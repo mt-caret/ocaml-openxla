@@ -1,0 +1,16 @@
+(rule
+ (targets libopenxla.so build-report.json)
+ (deps ../tools/build.py ../tools/common.py pins.json build-flags.json
+       BUILD.bazel openxla.cc openxla.h
+       ../prepared/bundle.tar ../prepared/bazel
+       (sandbox always))
+ (action (run python3 ../tools/build.py)))
+
+(alias
+ (name native)
+ (deps libopenxla.so build-report.json))
+
+(install
+ (section stublibs)
+ (package openxla)
+ (files libopenxla.so))

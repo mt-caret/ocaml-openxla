@@ -1,14 +1,15 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 
 cc_binary(
-    name = "libocaml_xla_probe.so",
-    srcs = ["probe.cc"],
+    name = "libopenxla.so",
+    srcs = ["openxla.cc", "openxla.h"],
     linkshared = True,
     linkstatic = True,
     deps = [
         "//xla/hlo/builder:xla_builder",
         "//xla/hlo/builder/lib:constants",
         "//xla:literal",
+        "//xla:shape_util",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_executable",
         "//xla/pjrt/plugin/xla_cpu:cpu_client_options",

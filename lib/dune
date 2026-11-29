@@ -1,0 +1,14 @@
+(library
+ (name openxla)
+ (public_name openxla)
+ (libraries bigarray)
+ (foreign_stubs
+  (language c)
+  (names openxla_stubs)
+  (flags :standard -Wall -Wextra -Werror=implicit-function-declaration))
+ (c_library_flags -ldl -lpthread))
+
+(rule
+ (targets openxla.h)
+ (deps ../native/openxla.h)
+ (action (copy %{deps} %{targets})))

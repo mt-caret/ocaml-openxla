@@ -1,0 +1,4 @@
+(executable
+ (name vector_add)
+ (libraries openxla bigarray)
+ (link_deps ../native/libopenxla.so))

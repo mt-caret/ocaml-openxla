@@ -1,0 +1,27 @@
+(executable
+ (name bindings)
+ (modules bindings)
+ (modes byte exe)
+ (libraries openxla bigarray threads))
+
+(rule
+ (alias runtest)
+ (deps ../lib/dllopenxla_stubs.so)
+ (action
+  (progn
+   (setenv OPENXLA_LIBRARY /does/not/exist/libopenxla.so
+    (run %{exe:bindings.exe} --missing-backend))
+   (setenv OPENXLA_LIBRARY %{dep:../native/libopenxla.so}
+    (progn
+     (run %{exe:bindings.exe})
+     (run %{bin:ocamlrun} -I ../lib %{exe:bindings.bc} --bytecode-smoke)
+     (run %{exe:bindings.exe} --loader-errors))))))
+
+(rule
+ (alias check-driver)
+ (deps test_prepare.py ../tools/prepare.py ../tools/common.py)
+ (action (run python3 test_prepare.py)))
+
+(alias
+ (name runtest)
+ (deps (alias check-driver)))

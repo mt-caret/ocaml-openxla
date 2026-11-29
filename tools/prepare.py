@@ -7,8 +7,8 @@ from pathlib import Path
 import shutil
 import tarfile
 
-from common import (ROOT, TARGET, bazel_command, digest, environment,
-                    read_json, require_platform, run)
+from common import (ROOT, NATIVE, TARGET, bazel_command, digest, environment,
+                    read_json, require_platform, run, overlay_adapter)
 
 
 def relocate_vendor_links(work):
@@ -79,7 +79,7 @@ def main():
         with tarfile.open(archive) as tar:
             tar.extractall(work, filter="data")
         (work / ("xla-" + commit)).rename(source)
-    shutil.copytree(ROOT / "adapter", source / "ocaml_probe", dirs_exist_ok=True)
+    overlay_adapter(source)
     run([*bazel_command(bazel, work, "vendor"), TARGET],
         cwd=source, env=environment(work))
 
@@ -87,7 +87,7 @@ def main():
     # must be regenerated against the new output base in the build sandbox.
     relocate_vendor_links(work)
     manifest = {"pins": pins, "flags": read_json("build-flags.json"),
-                "build_file_sha256": digest(ROOT / "adapter" / "BUILD.bazel")}
+                "build_file_sha256": digest(NATIVE / "BUILD.bazel")}
     (work / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
     def exclude_outputs(info):

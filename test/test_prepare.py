@@ -1,9 +1,11 @@
 """Fast regression tests for the portability bugs found during the experiment."""
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).absolute().parent.parent / "tools"))
 from prepare import relocate_vendor_links
 
 

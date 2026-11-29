@@ -7,12 +7,13 @@ import platform
 import subprocess
 
 # Do not resolve symlinks: Dune's symlink sandbox must remain the working root.
-ROOT = Path(__file__).absolute().parent
-TARGET = "//ocaml_probe:libocaml_xla_probe.so"
+ROOT = Path(__file__).absolute().parent.parent
+NATIVE = ROOT / "native"
+TARGET = "//ocaml_openxla:libopenxla.so"
 
 
 def read_json(name):
-    return json.loads((ROOT / name).read_text())
+    return json.loads((NATIVE / name).read_text())
 
 
 def digest(path):
@@ -51,3 +52,11 @@ def bazel_command(bazel, work, command):
 def run(command, **kwargs):
     print("Running:", " ".join(map(str, command)), flush=True)
     subprocess.run(command, check=True, **kwargs)
+
+
+def overlay_adapter(source):
+    import shutil
+    destination = source / "ocaml_openxla"
+    destination.mkdir(exist_ok=True)
+    for name in ("BUILD.bazel", "openxla.cc", "openxla.h"):
+        shutil.copy2(NATIVE / name, destination / name)
