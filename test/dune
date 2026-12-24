@@ -25,3 +25,12 @@
 (alias
  (name runtest)
  (deps (alias check-driver)))
+
+(rule
+ (alias runtest-gpu)
+ (enabled_if (= %{profile} cuda))
+ (deps ../native/pjrt_c_api_gpu_plugin.so)
+ (action
+  (setenv OPENXLA_LIBRARY %{dep:../native/libopenxla.so}
+   (setenv OPENXLA_GPU_PLUGIN ""
+    (run %{exe:bindings.exe} --gpu)))))

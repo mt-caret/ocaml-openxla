@@ -1,3 +1,5 @@
 /prepared/
 /_build/
+/_build-cuda/
+/_opam/
 **/__pycache__/

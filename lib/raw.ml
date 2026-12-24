@@ -1,0 +1,300 @@
+(* The public API supplies abstract handles and C-layout host arrays. Keep
+   every primitive boxed so the native and bytecode C entry points agree.
+   [%c.alloc] roots the interpolated OCaml arguments until CAMLreturn. *)
+type client
+type buffer
+type builder
+type op
+type computation
+type executable
+type shape = int * int array
+type ('a, 'b) host = ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t
+
+[%%c {|
+#include "interop.h"
+
+/* Arguments to a blocking call must already be stable C pointers or scalars.
+   Capture a native error before reacquiring the runtime and running signals. */
+#define BLOCKING_CALL(call) do { \
+  char error[4096]; \
+  caml_enter_blocking_section(); \
+  int status = (call); \
+  save_error(status, error, sizeof(error)); \
+  caml_leave_blocking_section(); \
+  if (status) raise_error(error); \
+} while (0)
+|}]
+
+let load path =
+  [%c.alloc {|
+    if (strlen(String_val(%{path:string value})) != caml_string_length(%{path}))
+      caml_invalid_argument("Openxla: library path contains NUL");
+    ensure_backend(String_val(%{path}));
+  |}]
+
+let client () =
+  [%c.alloc ({|
+    CAMLlocal1(result);
+    ensure_backend(NULL);
+    result = allocate_handle(OX_CLIENT, 1024 * 1024);
+    struct handle *owner = Handle(result);
+    BLOCKING_CALL(api->client_create(&owner->pointer));
+    CAMLreturn(result);
+  |} : client value)]
+
+let gpu path device fraction preallocate =
+  [%c.alloc ({|
+    CAMLlocal1(result);
+    ensure_backend(NULL);
+    intnat index = Long_val(%{device:int value});
+    if (index < 0 || index > INT_MAX) caml_invalid_argument("Openxla: invalid GPU ordinal");
+    int reserve = Bool_val(%{preallocate:bool value});
+    float limit = Double_val(%{fraction:float value});
+    if (!(limit > 0 && limit <= 1)) caml_invalid_argument("Openxla: invalid GPU memory fraction");
+    char plugin[PATH_MAX];
+    resolve_plugin(%{path:string value}, plugin);
+    result = allocate_handle(OX_CLIENT, 1024 * 1024);
+    struct handle *owner = Handle(result);
+    BLOCKING_CALL(api->gpu_create(plugin, (int)index, limit, reserve, &owner->pointer));
+    CAMLreturn(result);
+  |} : client value)]
+
+let client_info client =
+  [%c.alloc ({|
+    CAMLlocal3(result, platform_value, device_value);
+    char platform[256], device[256];
+    check(api->client_info(get_handle(%{client:client value}, OX_CLIENT),
+                           platform, device, sizeof(platform)));
+    platform_value = caml_copy_string(platform);
+    device_value = caml_copy_string(device);
+    result = caml_alloc_tuple(2);
+    Store_field(result, 0, platform_value);
+    Store_field(result, 1, device_value);
+    CAMLreturn(result);
+  |} : (string * string) value)]
+
+let device_count client =
+  [%c.alloc ({|
+    int count;
+    check(api->client_device_count(get_handle(%{client:client value}, OX_CLIENT), &count));
+    CAMLreturn(Val_int(count));
+  |} : int value)]
+
+let element_type kind =
+  [%c.alloc ({|
+    CAMLreturn(Val_int(element_type(Caml_ba_kind_val(%{kind:('a, 'b) Bigarray.kind value}))));
+  |} : int value)]
+
+let buffer client array bf16_bits =
+  [%c.alloc ({|
+    CAMLlocal1(result);
+    ox_shape shape;
+    size_t bytes = input_shape(%{array:('a, 'b) host value}, %{bf16_bits:bool value}, &shape);
+    result = allocate_handle(OX_BUFFER, bytes);
+    void *c = get_handle(%{client:client value}, OX_CLIENT);
+    void *data = Caml_ba_data_val(%{array});
+    struct handle *owner = Handle(result);
+    BLOCKING_CALL(api->buffer_create(c, &shape, data, bytes, &owner->pointer));
+    CAMLreturn(result);
+  |} : buffer value)]
+
+let buffer_shape buffer =
+  [%c.alloc ({|
+    ox_shape shape;
+    check(api->buffer_shape(get_handle(%{buffer:buffer value}, OX_BUFFER), &shape));
+    CAMLreturn(export_shape(&shape));
+  |} : shape value)]
+
+let buffer_copy buffer array bf16_bits =
+  [%c.alloc {|
+    ox_shape expected, actual;
+    void *b = get_handle(%{buffer:buffer value}, OX_BUFFER);
+    check(api->buffer_shape(b, &expected));
+    bigarray_shape(%{array:('a, 'b) host value}, Bool_val(%{bf16_bits:bool value}), &actual);
+    if (expected.dtype != actual.dtype || expected.rank != actual.rank ||
+        memcmp(expected.dims, actual.dims, expected.rank * sizeof(int64_t)) != 0)
+      caml_invalid_argument("Openxla: destination shape or kind does not match buffer");
+    void *data = Caml_ba_data_val(%{array});
+    size_t bytes = caml_ba_byte_size(Caml_ba_array_val(%{array}));
+    BLOCKING_CALL(api->buffer_copy(b, data, bytes));
+  |}]
+
+let builder name =
+  [%c.alloc ({|
+    CAMLlocal1(result);
+    ensure_backend(NULL);
+    result = allocate_handle(OX_BUILDER, 65536);
+    check(api->builder_create(String_val(%{name:string value}), &Handle(result)->pointer));
+    CAMLreturn(result);
+  |} : builder value)]
+
+let parameter builder dtype dims index name =
+  [%c.alloc ({|
+    CAMLlocal1(result);
+    ox_shape shape = {.dtype = Int_val(%{dtype:int value})};
+    shape.rank = dimensions(%{dims:int array value}, shape.dims);
+    result = allocate_handle(OX_OP, 1024);
+    check(api->parameter(get_handle(%{builder:builder value}, OX_BUILDER),
+                         Long_val(%{index:int value}), &shape, String_val(%{name:string value}),
+                         &Handle(result)->pointer));
+    CAMLreturn(result);
+  |} : op value)]
+
+let constant builder array bf16_bits =
+  [%c.alloc ({|
+    CAMLlocal1(result);
+    ox_shape shape;
+    size_t bytes = input_shape(%{array:('a, 'b) host value}, %{bf16_bits:bool value}, &shape);
+    result = allocate_handle(OX_OP, bytes + 1024);
+    check(api->constant(get_handle(%{builder:builder value}, OX_BUILDER), &shape,
+                        Caml_ba_data_val(%{array}), bytes, &Handle(result)->pointer));
+    CAMLreturn(result);
+  |} : op value)]
+
+[%%c {|
+#define OP(x) get_handle((x), OX_OP)
+
+/* Install a GC owner before entering the adapter, including on error paths. */
+#define RETURN_OP(field, ...) do { \
+  CAMLlocal1(result); \
+  result = allocate_handle(OX_OP, 1024); \
+  check(api->field(__VA_ARGS__, &Handle(result)->pointer)); \
+  CAMLreturn(result); \
+} while (0)
+
+static value axis_op(int (*field)(void *, int, const int64_t *, void **),
+                     value operand, value axes) {
+  CAMLparam2(operand, axes);
+  CAMLlocal1(result);
+  int64_t dims[OX_MAX_RANK];
+  int count = dimensions(axes, dims);
+  result = allocate_handle(OX_OP, 1024);
+  check(field(OP(operand), count, dims, &Handle(result)->pointer));
+  CAMLreturn(result);
+}
+|}]
+
+let binary operation lhs rhs =
+  [%c.alloc ({|
+    RETURN_OP(binary, Int_val(%{operation:int value}), OP(%{lhs:op value}), OP(%{rhs:op value}));
+  |} : op value)]
+
+let unary operation operand =
+  [%c.alloc ({|
+    RETURN_OP(unary, Int_val(%{operation:int value}), OP(%{operand:op value}));
+  |} : op value)]
+
+let select mask on_true on_false =
+  [%c.alloc ({|
+    RETURN_OP(select, OP(%{mask:op value}), OP(%{on_true:op value}), OP(%{on_false:op value}));
+  |} : op value)]
+
+let reshape operand dims =
+  [%c.alloc ({|
+    CAMLreturn(axis_op(api->reshape, %{operand:op value}, %{dims:int array value}));
+  |} : op value)]
+
+let transpose operand axes =
+  [%c.alloc ({|
+    CAMLreturn(axis_op(api->transpose, %{operand:op value}, %{axes:int array value}));
+  |} : op value)]
+
+let reduce_sum operand axes =
+  [%c.alloc ({|
+    CAMLreturn(axis_op(api->reduce_sum, %{operand:op value}, %{axes:int array value}));
+  |} : op value)]
+
+let broadcast operand dims axes =
+  [%c.alloc ({|
+    int64_t shape[OX_MAX_RANK], mapping[OX_MAX_RANK];
+    int rank = dimensions(%{dims:int array value}, shape);
+    int count = dimensions(%{axes:int array value}, mapping);
+    RETURN_OP(broadcast, OP(%{operand:op value}), rank, shape, count, mapping);
+  |} : op value)]
+
+let convert operand dtype =
+  [%c.alloc ({|
+    RETURN_OP(convert, OP(%{operand:op value}), Int_val(%{dtype:int value}));
+  |} : op value)]
+
+let op_shape operand =
+  [%c.alloc ({|
+    ox_shape shape;
+    check(api->op_shape(OP(%{operand:op value}), &shape));
+    CAMLreturn(export_shape(&shape));
+  |} : shape value)]
+
+let computation roots tuple =
+  [%c.alloc ({|
+    CAMLlocal1(result);
+    mlsize_t count = Wosize_val(%{roots:op array value});
+    if (count < 1 || count > INT_MAX) caml_invalid_argument("Openxla: invalid root count");
+    result = allocate_handle(OX_COMPUTATION, 1024 * 1024);
+    /* Validate before allocating C storage, so exceptions cannot leak it. */
+    for (mlsize_t i = 0; i < count; ++i) (void)OP(Field(%{roots}, i));
+    void **values = malloc(count * sizeof(void *));
+    if (!values) caml_raise_out_of_memory();
+    for (mlsize_t i = 0; i < count; ++i) values[i] = OP(Field(%{roots}, i));
+    int status = api->computation_build(values, count, Bool_val(%{tuple:bool value}),
+                                        &Handle(result)->pointer);
+    free(values);
+    check(status);
+    CAMLreturn(result);
+  |} : computation value)]
+
+let hlo_text computation =
+  [%c.alloc ({|
+    const char *text;
+    check(api->hlo_text(get_handle(%{computation:computation value}, OX_COMPUTATION), &text));
+    CAMLreturn(caml_copy_string(text));
+  |} : string value)]
+
+let compile client computation =
+  [%c.alloc ({|
+    CAMLlocal1(result);
+    result = allocate_handle(OX_EXECUTABLE, 16 * 1024 * 1024);
+    void *c = get_handle(%{client:client value}, OX_CLIENT);
+    void *comp = get_handle(%{computation:computation value}, OX_COMPUTATION);
+    struct handle *owner = Handle(result);
+    BLOCKING_CALL(api->compile(c, comp, &owner->pointer));
+    CAMLreturn(result);
+  |} : executable value)]
+
+let execute executable arguments =
+  [%c.alloc ({|
+    CAMLlocal2(result, item);
+    void *e = get_handle(%{executable:executable value}, OX_EXECUTABLE);
+    int inputs, outputs;
+    check(api->executable_counts(e, &inputs, &outputs));
+    if (Wosize_val(%{arguments:buffer array value}) != (mlsize_t)inputs)
+      caml_invalid_argument("Openxla: incorrect number of executable arguments");
+    for (int i = 0; i < inputs; ++i) (void)get_handle(Field(%{arguments}, i), OX_BUFFER);
+    result = caml_alloc(outputs, 0);
+    for (int i = 0; i < outputs; ++i) Store_field(result, i, Val_unit);
+    for (int i = 0; i < outputs; ++i) {
+      ox_shape shape;
+      check(api->executable_output_shape(e, i, &shape));
+      item = allocate_handle(OX_BUFFER, shape_bytes(&shape));
+      Store_field(result, i, item);
+    }
+    void **args = calloc(inputs ? inputs : 1, sizeof(void *));
+    void **out = calloc(outputs, sizeof(void *));
+    struct handle **owners = calloc(outputs, sizeof(struct handle *));
+    if (!args || !out || !owners) {
+      free(args); free(out); free(owners);
+      caml_raise_out_of_memory();
+    }
+    for (int i = 0; i < inputs; ++i) args[i] = get_handle(Field(%{arguments}, i), OX_BUFFER);
+    for (int i = 0; i < outputs; ++i) owners[i] = Handle(Field(result, i));
+    char error[4096];
+    caml_enter_blocking_section();
+    int status = api->execute(e, args, inputs, out);
+    save_error(status, error, sizeof(error));
+    for (int i = 0; i < outputs; ++i) owners[i]->pointer = out[i];
+    free(args);
+    free(out);
+    free(owners);
+    caml_leave_blocking_section();
+    if (status) raise_error(error);
+    CAMLreturn(result);
+  |} : buffer array value)]

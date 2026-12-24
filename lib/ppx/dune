@@ -1,0 +1,4 @@
+(library
+ (name ppx_openxla)
+ (kind ppx_rewriter)
+ (libraries ppxlib ppx_c_bindings.common))

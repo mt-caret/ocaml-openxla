@@ -4,9 +4,57 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).absolute().parent.parent / "tools"))
-from prepare import relocate_vendor_links
+from common import copy_source, dependency_digest, digest
+from prepare import prepare_bazel, relocate_vendor_links
+
+
+class SourceTests(unittest.TestCase):
+    def test_patch_change_invalidates_preparation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            checkout = Path(temporary)
+            llvm = checkout / "third_party" / "llvm"
+            llvm.mkdir(parents=True)
+            with patch("common.OPENXLA", checkout):
+                (llvm / "fix.patch").write_text("first")
+                original = dependency_digest()
+                (llvm / ".github").mkdir()
+                (llvm / ".github" / "workflow").write_text("ignored")
+                self.assertEqual(original, dependency_digest())
+                (llvm / "fix.patch").write_text("second")
+                self.assertNotEqual(original, dependency_digest())
+
+    def test_reuse_verified_bazel(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            installed = work / "installed"
+            installed.write_bytes(b"pinned binary")
+            dest = work / "bazel"
+            with patch("prepare.shutil.which", return_value=str(installed)), \
+                    patch("prepare.run") as run:
+                prepare_bazel(dest, {"bazel_sha256": digest(installed)})
+                run.assert_not_called()
+            self.assertEqual(dest.read_bytes(), installed.read_bytes())
+
+    def test_copy_source_preserves_prepared_lock(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            checkout, work = parent / "checkout", parent / "work"
+            checkout.mkdir()
+            work.mkdir()
+            (checkout / ".git").write_text("gitdir: elsewhere")
+            (checkout / ".bazelrc").write_text("options")
+            (checkout / "bazel-bin").symlink_to(parent / "missing")
+            (checkout / "MODULE.bazel.lock").write_text("unrelated")
+            (work / "MODULE.bazel.lock").write_text("prepared")
+            with patch("common.OPENXLA", checkout):
+                copy_source(work)
+            self.assertEqual((work / "MODULE.bazel.lock").read_text(), "prepared")
+            self.assertEqual((work / ".bazelrc").read_text(), "options")
+            self.assertFalse((work / ".git").exists())
+            self.assertFalse(os.path.lexists(work / "bazel-bin"))
 
 
 class VendorRelocationTests(unittest.TestCase):

@@ -1,14 +1,23 @@
 (library
  (name openxla)
  (public_name openxla)
+ (private_modules raw)
+ (preprocess (per_module ((pps ppx_openxla) raw)))
  (libraries bigarray)
  (foreign_stubs
   (language c)
-  (names openxla_stubs)
-  (flags :standard -Wall -Wextra -Werror=implicit-function-declaration))
+  (names raw_stubs)
+  (flags :standard -D_GNU_SOURCE -Wall -Wextra -Werror=implicit-function-declaration))
  (c_library_flags -ldl -lpthread))
 
 (rule
  (targets openxla.h)
  (deps ../native/openxla.h)
  (action (copy %{deps} %{targets})))
+
+(rule
+ (target raw_stubs.c)
+ (deps raw.ml)
+ ; The generator derives C identifiers from the filename. Some Dune versions
+ ; expand dep variables to ./raw.ml, which gives an invalid leading dot.
+ (action (with-stdout-to %{target} (run %{bin:ppx-c-bindings} raw.ml))))

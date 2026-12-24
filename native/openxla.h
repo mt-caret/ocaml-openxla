@@ -5,12 +5,31 @@
 #include <stdint.h>
 
 /* Private, versioned C boundary. C++ objects never cross into OCaml. */
-#define OX_ABI_VERSION 1
+#define OX_ABI_VERSION 2
 #define OX_MAX_RANK 16
 enum ox_kind { OX_CLIENT, OX_BUILDER, OX_OP, OX_COMPUTATION, OX_BUFFER, OX_EXECUTABLE };
-enum ox_dtype { OX_F32, OX_F64, OX_S32, OX_S64 };
-enum ox_binary { OX_ADD, OX_SUB, OX_MUL, OX_DIV, OX_MIN, OX_MAX, OX_DOT };
-enum ox_unary { OX_NEG, OX_EXP, OX_LOG, OX_TANH, OX_SQRT, OX_ABS };
+enum ox_dtype {
+  OX_F32, OX_F64, OX_S32, OX_S64, OX_PRED, OX_S8, OX_U8, OX_S16, OX_U16,
+  OX_F16, OX_BF16
+};
+static inline int ox_width(int dtype) {
+  switch (dtype) {
+    case OX_PRED: case OX_S8: case OX_U8: return 1;
+    case OX_F16: case OX_BF16: case OX_S16: case OX_U16: return 2;
+    case OX_F32: case OX_S32: return 4;
+    case OX_F64: case OX_S64: return 8;
+    default: return 0;
+  }
+}
+enum ox_binary {
+  OX_ADD, OX_SUB, OX_MUL, OX_DIV, OX_MIN, OX_MAX, OX_DOT,
+  OX_EQ, OX_NE, OX_LT, OX_LE, OX_GT, OX_GE, OX_AND, OX_OR, OX_XOR, OX_POW
+};
+enum ox_unary {
+  OX_NEG, OX_EXP, OX_LOG, OX_TANH, OX_SQRT, OX_ABS,
+  OX_SIN, OX_COS, OX_NOT, OX_EXPM1, OX_LOG1P, OX_RSQRT, OX_ERF,
+  OX_ZEROS_LIKE, OX_ONES_LIKE
+};
 
 typedef struct {
   int dtype;
@@ -25,6 +44,9 @@ typedef struct {
   const char *(*error)(void);
   void (*destroy)(int kind, void *handle);
   int (*client_create)(void **out);
+  int (*gpu_create)(const char *plugin, int device, float fraction,
+                    int preallocate, void **out);
+  int (*client_info)(void *client, char *platform, char *device, size_t size);
   int (*client_device_count)(void *client, int *out);
   int (*buffer_create)(void *client, const ox_shape *shape, const void *data,
                        size_t bytes, void **out);
@@ -37,6 +59,7 @@ typedef struct {
                   size_t bytes, void **out);
   int (*binary)(int operation, void *lhs, void *rhs, void **out);
   int (*unary)(int operation, void *operand, void **out);
+  int (*select)(void *mask, void *when_true, void *when_false, void **out);
   int (*reshape)(void *operand, int rank, const int64_t *dims, void **out);
   int (*transpose)(void *operand, int rank, const int64_t *permutation, void **out);
   int (*broadcast)(void *operand, int rank, const int64_t *dims,
@@ -45,6 +68,7 @@ typedef struct {
   int (*convert)(void *operand, int dtype, void **out);
   int (*op_shape)(void *operand, ox_shape *out);
   int (*computation_build)(void *const *roots, int count, int tuple, void **out);
+  int (*hlo_text)(void *computation, const char **out);
   int (*compile)(void *client, void *computation, void **out);
   int (*executable_counts)(void *executable, int *inputs, int *outputs);
   int (*executable_output_shape)(void *executable, int index, ox_shape *out);

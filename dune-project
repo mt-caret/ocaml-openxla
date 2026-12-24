@@ -1,4 +1,4 @@
-(lang dune 3.1)
+(lang dune 3.17)
 (name openxla)
 (generate_opam_files true)
 (source (github mt-caret/ocaml-openxla))
@@ -7,5 +7,9 @@
 (license MIT)
 (package
  (name openxla)
- (synopsis "OCaml bindings to OpenXLA with a source-built CPU backend")
- (depends (ocaml (>= 4.14)) dune))
+ (synopsis "OCaml bindings to OpenXLA for CPU and CUDA")
+ (depends
+  (ocaml (>= 5.2))
+  dune
+  ppx_c_bindings
+  ppxlib))

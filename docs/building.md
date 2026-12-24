@@ -1,99 +1,129 @@
-# Building and developing ocaml-openxla
+# Building ocaml-openxla
 
-## Source preparation
+## OCaml toolchain
 
-`python3 tools/prepare.py --work-dir /tmp/ocaml-openxla-deps` downloads the
-pinned Bazel executable, XLA source, compiler toolchain, and transitive
-dependencies. It creates `prepared/bundle.tar` and `prepared/bazel`; these are
-ignored by Git. It does not download a precompiled XLA library.
-
-Preparation needs network access. The compilation action starts with fresh
-Bazel state and blocks networking for Bazel and its subprocesses using
-Bubblewrap. Dune never downloads dependencies implicitly. Keep the preparation
-directory for retries; use a fresh directory when changing source pins.
-
-`native/pins.json` contains the source revision and checksums.
-`native/build-flags.json` controls Bazel, including its 100-job limit; Dune's
-`-j` option does not control that limit. Changes to these files or
-`native/BUILD.bazel` require running preparation again. Edits to the native
-adapter are overlaid onto the prepared sources during compilation.
-
-The checkout and Dune build directory must be outside `/tmp`, which is hidden
-from the native build.
-Allow disk space for the approximately 16 GB bundle, its sandbox copy, extracted
-sources and compiler outputs. The project currently targets Linux x86-64.
-Bubblewrap must be allowed to create a network namespace; some containers and
-CI runners prohibit this.
-
-## Commands
+The tested switch uses OxCaml 5.4.0+ox and Dune 3.25.0. From the project
+root, create a local switch using the checked-in `openxla.opam.locked` and
+the same OxCaml repository snapshot as Fox.
 
 ```sh
-dune build @check-driver       # Fast preparation-driver regression tests.
-dune build @native             # Only the native shared library.
-dune build                     # Library, examples, and tests.
-dune runtest                   # Numerical, lifetime, error, and loader tests.
+opam switch create . 5.4.0+ox --deps-only --locked \
+  --repos ox-b55228f98b66=git+https://github.com/oxcaml/opam-repository.git#b55228f98b66180813286ab3b6719436efb29529,default
+eval "$(opam env)"
+```
+
+The snapshot matters because the `oxcaml` metapackage uses the version name
+`latest`. In a compatible existing switch, run
+`opam install --deps-only --locked .`. To update the lock intentionally, run
+`dune build openxla.opam` followed by `opam lock ./openxla.opam`.
+
+## Native build
+
+Use Linux x86-64, Git, Python 3.9+, tar, curl, a C compiler and Bubblewrap.
+The checkout, Dune build directory and optional Bazel cache must be outside
+`/tmp`. Bubblewrap must be allowed to create a network namespace.
+
+```sh
+python3 tools/prepare.py
+export OPENXLA_BAZEL_CACHE="$HOME/.cache/ocaml-openxla/bazel"  # optional
+dune build
+dune runtest
 dune exec examples/vector_add.exe
 ```
 
-Unchanged builds skip the native action. Without a compiler cache, changes to
-native inputs trigger a full XLA rebuild. To retain Bazel action results:
+Preparation is the only step here that needs network access. It initializes
+the [OpenXLA submodule](../vendor/openxla) if needed. The submodule pins XLA
+and specifies the Bazel version in `.bazelversion`. Preparation reuses an
+installed `bazel` if it matches [the pinned checksum](../native/pins.json),
+otherwise it downloads the corresponding Linux executable.
+
+Bazel resolves and patches XLA's [dependencies](dependencies.md) in a
+separate workspace. Preparation saves its vendor tree and generated module
+lockfile in `prepared/bundle.tar` and copies Bazel to `prepared/bazel`.
+The submodule remains a direct Dune dependency. Keep the preparation
+workspace for retries, or set `--work-dir` to a dedicated path outside the
+checkout. The default is `~/.cache/ocaml-openxla/<xla-commit>/cpu`.
+
+Allow space for the workspace, the roughly 16 GB CPU bundle, sandbox
+copies, compiler outputs, and any optional cache. The native action uses
+fresh Bazel state and disables downloads. Bubblewrap blocks networking and
+hides the host's `/tmp` during compilation. Host utilities and the kernel
+remain inputs. Only use bundles you trust.
+
+`dune build @check-driver` runs the fast Python tests. `dune build @native`
+builds just the shared backend. Unchanged native inputs skip the build.
+The optional Bazel disk cache reuses compiled objects across rebuilds.
+Bazel uses up to 100 jobs as set in [build-flags.json](../native/build-flags.json),
+independently of Dune's `-j`.
+
+After changing the submodule revision, run `git submodule update --init`
+and prepare again. Rerun preparation after changing pins, Bazel flags, or
+`native/BUILD.bazel`. Use a fresh work directory when changing pins.
+C++ adapter edits only require a rebuild.
+
+## CUDA
+
+The default build includes a CPU client and a loader for CUDA PJRT plugins.
+For the optional source-built NVIDIA plugin, prepare the CPU dependencies
+above, then use a separate CUDA workspace. The plugin is built from the
+same OpenXLA revision. It needs about 25 GB for its bundle alone.
 
 ```sh
-export OPENXLA_BAZEL_CACHE="$HOME/.cache/ocaml-openxla/bazel"
-dune build
+cuda_work="$HOME/.cache/ocaml-openxla/cuda-work"
+python3 tools/prepare.py --cuda --work-dir "$cuda_work"
+dune build --profile cuda @install
+tools/with-cuda "$cuda_work" dune build --profile cuda @runtest-gpu --force
 ```
 
-The optional cache must be outside `/tmp`. It contains compilation results,
-not required source dependencies; deleting it only affects build speed.
-The workspace uses copy sandboxing consistently. Switching sandbox modes can
-invalidate the native action.
+The CUDA profile installs the plugin next to `libopenxla.so`. To build just
+the plugin, use `dune build --profile cuda @cuda`. The
+[CUDA flags](../native/cuda-flags.json) select Clang, CUDA 12.9.1, cuDNN 9.8,
+and targets `sm_80,compute_89`. Execution uses one GPU without NCCL collectives.
 
-## Installation and backend loading
+Use `tools/with-cuda "$cuda_work" COMMAND [ARGS...]` to run with the NVIDIA
+libraries, `ptxas` and libdevice from preparation. The host supplies the
+NVIDIA driver. You can omit the helper when a compatible toolkit is already
+on the runtime search paths.
+
+```ocaml
+let client = Openxla.Client.gpu ~device:0 ~memory_fraction:0.1 ()
+let () = print_endline (Openxla.Client.device_kind client)
+```
+
+Device ordinals follow `CUDA_VISIBLE_DEVICES`. Allocation grows on demand
+unless `~preallocate:true` is set. The default memory fraction is 0.75.
+GPU initialization errors raise `Openxla.Error`. Use an explicit client
+per backend and reuse it across compilations.
+
+To use an existing compatible CUDA PJRT plugin, pass its absolute path with
+`~plugin` or set `OPENXLA_GPU_PLUGIN`. In that case only the default CPU build
+is needed. Set the plugin path before the first GPU client is created.
+
+## Installation
 
 ```sh
 dune build @install
 dune install --prefix /path/to/prefix
 ```
 
-This installs the OCaml `openxla` package and `libopenxla.so` in `lib/stublibs`.
-Use the same OCaml compiler when building consumers. The native library is
-found beside the OCaml stub DLL, through `CAML_LD_LIBRARY_PATH`, in the active
-opam switch, or relative to an executable in the installation's `bin/`.
-Inside this repository, `dune exec examples/vector_add.exe` finds the build
-output automatically.
+For a GPU installation add `--profile cuda` to both commands.
+Use the same OCaml compiler for consumers. The native libraries go in
+`lib/stublibs`. The loader searches beside the stub DLL, in the active opam
+switch, through `CAML_LD_LIBRARY_PATH`, and relative to the executable.
+For a custom layout, set `OPENXLA_LIBRARY=/path/to/libopenxla.so` or call
+`Openxla.Backend.load` before the first native operation. The backend and
+plugin stay loaded until process exit.
 
-For another installation layout, set
-`OPENXLA_LIBRARY=/path/to/prefix/lib/stublibs/libopenxla.so`, or call
-`Openxla.Backend.load` with that path before creating a client or builder.
-The backend remains loaded for the lifetime of the process. Only the installed
-library is needed at runtime, not the source, preparation workspace, or Bazel.
+## Binding design
 
-The package is not yet published in opam. Local installation still requires
-the explicit preparation step above; an ordinary opam build does not download
-the XLA dependencies.
+[The OCaml interface](../lib/openxla.mli) exposes opaque handles. The
+`ppx_c_bindings` generator emits C entry points from the OCaml bindings.
+The private [C interface](../native/openxla.h) separates the OCaml stubs
+from [the XLA C++ adapter](../native/openxla.cc).
 
-## Layout and build boundary
-
-* `lib/`: public OCaml API and GC-managed C stubs.
-* `native/`: private versioned C interface, XLA C++ adapter, and Bazel inputs.
-* `tools/`: dependency preparation and offline build drivers.
-* `test/`: OCaml integration tests and Python driver tests.
-* `examples/`: runnable OCaml programs.
-
-The adapter is compiled in Bazel's XLA graph; OCaml stubs use only its C
-interface. Buffers and executables retain their client, and operations retain
-their builder. Host transfers copy data. Execution waits for results and
-disables input donation. Compilation and transfers release the OCaml runtime
-lock. Builders must not be modified concurrently.
-
-The preparation driver rewrites vendored absolute links and replaces disposable
-Python bytecode-cache links so the bundle can move into a Dune sandbox.
-The offline driver uses `--repository_disable_download` rather than `--nofetch`,
-which would prevent even local initialization of Bazel's bundled tools. A private
-`/tmp` hides preparation caches, while an explicit `/dev` bind supplies device
-nodes required by code generators.
-
-The bundle is a trusted, locally generated input. Host utilities and the kernel
-remain build inputs; this is not a promise of bit-for-bit reproducibility across
-machines. Portability beyond the tested Linux CPU configuration remains work
-for future releases.
+Buffers and executables retain their client. Each operation retains its
+builder. Use a fresh builder for each computation, and avoid concurrent
+access to a builder. Transfers copy data. Execution waits for results and
+preserves input buffers. Compilation, transfers and execution release the
+OCaml runtime lock. Buffer sizes count toward GC pressure, though collection
+can lag behind the last use.

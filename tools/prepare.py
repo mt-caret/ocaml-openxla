@@ -5,10 +5,10 @@ import json
 import os
 from pathlib import Path
 import shutil
-import tarfile
+import subprocess
 
-from common import (ROOT, NATIVE, TARGET, bazel_command, digest, environment,
-                    read_json, require_platform, run, overlay_adapter)
+from common import (OPENXLA, ROOT, bazel_command, copy_source, digest,
+                    environment, manifest, overlay_adapter, require_platform, run)
 
 
 def relocate_vendor_links(work):
@@ -36,71 +36,87 @@ def relocate_vendor_links(work):
             path.symlink_to(os.path.relpath(target, path.parent))
 
 
-def download(url, destination, expected):
-    if not destination.exists() or digest(destination) != expected:
-        temporary = destination.with_suffix(".download")
-        run(["curl", "--fail", "--location", "--retry", "2",
-             "--output", str(temporary), url])
-        if digest(temporary) != expected:
-            temporary.unlink()
-            raise SystemExit("Checksum mismatch for " + url)
-        temporary.replace(destination)
+def prepare_bazel(destination, pins):
+    expected = pins["bazel_sha256"]
+    if destination.is_file() and digest(destination) == expected:
+        return
+    installed = shutil.which("bazel")
+    if installed and digest(installed) == expected:
+        shutil.copyfile(installed, destination)
+        return
+    version = pins["bazel_version"]
+    url = f"https://releases.bazel.build/{version}/release/bazel-{version}-linux-x86_64"
+    temporary = destination.with_suffix(".download")
+    run(["curl", "--fail", "--location", "--retry", "2",
+         "--output", str(temporary), url])
+    if digest(temporary) != expected:
+        temporary.unlink()
+        raise SystemExit("Checksum mismatch for " + url)
+    temporary.replace(destination)
+
+
+def submodule_revision():
+    if not (OPENXLA / ".bazelversion").is_file():
+        run(["git", "submodule", "update", "--init", "vendor/openxla"], cwd=ROOT)
+    def revision(path, ref):
+        return subprocess.check_output(["git", "rev-parse", ref], cwd=path, text=True).strip()
+    commit = revision(ROOT, ":vendor/openxla")
+    if revision(OPENXLA, "HEAD") != commit:
+        raise SystemExit("OpenXLA checkout differs from the gitlink. Run git submodule update.")
+    return commit
 
 
 def main():
     require_platform()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--work-dir", type=Path, required=True,
+    parser.add_argument("--cuda", action="store_true",
+                        help="Prepare the optional CUDA PJRT plugin separately")
+    parser.add_argument("--work-dir", type=Path,
                         help="Dedicated preparation directory; retained for retries")
     args = parser.parse_args()
-    work = args.work_dir.resolve()
+    commit = submodule_revision()
+    default = Path.home() / ".cache" / "ocaml-openxla" / commit / ("cuda" if args.cuda else "cpu")
+    work = (args.work_dir or default).resolve()
+    if work.is_relative_to(ROOT) or ROOT.is_relative_to(work):
+        raise SystemExit("Use a dedicated preparation directory outside the checkout.")
     work.mkdir(parents=True, exist_ok=True)
-    pins = read_json("pins.json")
+    config = manifest(args.cuda)
+    pins = config["pins"]
     # Refuse to accidentally reuse a workspace from a different source pin.
     stamp = work / "pins.json"
-    if stamp.exists() and json.loads(stamp.read_text()) != pins:
+    identity = {**pins, "xla_commit": commit}
+    if stamp.exists() and json.loads(stamp.read_text()) != identity:
         raise SystemExit("Pins changed; use a fresh --work-dir.")
-    stamp.write_text(json.dumps(pins))
+    stamp.write_text(json.dumps(identity))
+    target_stamp = work / "target"
+    if target_stamp.exists() and target_stamp.read_text() != config["target"]:
+        raise SystemExit("Use separate --work-dir directories for the CPU library and CUDA plugin.")
+    target_stamp.write_text(config["target"])
     prepared = ROOT / "prepared"
-    prepared.mkdir(exist_ok=True)
+    if args.cuda:
+        prepared = prepared / "cuda"
+    prepared.mkdir(parents=True, exist_ok=True)
     # Do not leave an old bundle available after an unsuccessful re-preparation.
     (prepared / "bundle.tar").unlink(missing_ok=True)
     bazel = work / "bazel"
-    version = pins["bazel_version"]
-    download(f"https://releases.bazel.build/{version}/release/bazel-{version}-linux-x86_64",
-             bazel, pins["bazel_sha256"])
+    prepare_bazel(bazel, pins)
     bazel.chmod(0o755)
-    archive = work / "xla.tar.gz"
-    commit = pins["xla_commit"]
-    download(f"https://codeload.github.com/openxla/xla/tar.gz/{commit}",
-             archive, pins["xla_sha256"])
     source = work / "xla"
-    if not source.exists():
-        with tarfile.open(archive) as tar:
-            tar.extractall(work, filter="data")
-        (work / ("xla-" + commit)).rename(source)
-    overlay_adapter(source)
-    run([*bazel_command(bazel, work, "vendor"), TARGET],
+    copy_source(source)
+    if not args.cuda:
+        overlay_adapter(source)
+    run([*bazel_command(bazel, work, "vendor", config), config["target"]],
         cwd=source, env=environment(work))
 
     # Configuration repos are regenerated by Bazel. The vendor redirect symlink
     # must be regenerated against the new output base in the build sandbox.
     relocate_vendor_links(work)
-    manifest = {"pins": pins, "flags": read_json("build-flags.json"),
-                "build_file_sha256": digest(NATIVE / "BUILD.bazel")}
-    (work / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-
-    def exclude_outputs(info):
-        parts = Path(info.name).parts
-        if len(parts) == 2 and parts[0] == "xla" and parts[1].startswith("bazel-"):
-            return None
-        return info
+    (work / "manifest.json").write_text(json.dumps({**config, "xla_commit": commit}, indent=2) + "\n")
 
     # A single declared, immutable input avoids hidden dependencies on ~/.cache.
     temporary = prepared / "bundle.tar.tmp"
-    with tarfile.open(temporary, "w") as tar:
-        for name in ("xla", "vendor", "manifest.json"):
-            tar.add(work / name, arcname=name, filter=exclude_outputs)
+    run(["tar", "-cf", str(temporary), "xla/MODULE.bazel.lock", "vendor", "manifest.json"],
+        cwd=work)
     shutil.copy2(bazel, prepared / "bazel")
     temporary.replace(prepared / "bundle.tar")
     print("Prepared", prepared / "bundle.tar", flush=True)

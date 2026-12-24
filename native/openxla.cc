@@ -5,13 +5,18 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
+#include "xla/hlo/builder/lib/constants.h"
 #include "xla/hlo/builder/xla_builder.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/literal.h"
+#include "xla/pjrt/c_api_client/pjrt_c_api_client.h"
+#include "xla/pjrt/pjrt_api.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
@@ -30,7 +35,22 @@ struct Builder {
 };
 using BuilderRef = std::shared_ptr<Builder>;
 struct Op { BuilderRef builder; xla::XlaOp value; };
-struct Buffer { Client client; std::unique_ptr<xla::PjRtBuffer> value; };
+struct Computation {
+  explicit Computation(xla::XlaComputation c) : value(std::move(c)) {}
+  xla::XlaComputation value;
+  std::mutex mutex;
+  std::string hlo;
+};
+struct Buffer {
+  Client client;
+  std::unique_ptr<xla::PjRtBuffer> value;
+  Buffer(Client c, std::unique_ptr<xla::PjRtBuffer> buffer)
+      : client(std::move(c)), value(std::move(buffer)) {
+    // PJRT's C API client initializes its shape cache lazily. Populate it
+    // before sharing the buffer with concurrent OCaml callers.
+    (void)value->on_device_shape();
+  }
+};
 struct Executable {
   Client client;
   std::unique_ptr<xla::PjRtLoadedExecutable> value;
@@ -68,6 +88,13 @@ xla::PrimitiveType Type(int dtype) {
     case OX_F64: return xla::F64;
     case OX_S32: return xla::S32;
     case OX_S64: return xla::S64;
+    case OX_PRED: return xla::PRED;
+    case OX_S8: return xla::S8;
+    case OX_U8: return xla::U8;
+    case OX_S16: return xla::S16;
+    case OX_U16: return xla::U16;
+    case OX_F16: return xla::F16;
+    case OX_BF16: return xla::BF16;
     default: return xla::PRIMITIVE_TYPE_INVALID;
   }
 }
@@ -81,7 +108,7 @@ absl::StatusOr<xla::Shape> Shape(const ox_shape& s) {
       return Invalid("Tensor dimensions overflow");
     elements *= s.dims[i];
   }
-  int width = s.dtype == OX_F64 || s.dtype == OX_S64 ? 8 : 4;
+  int width = ox_width(s.dtype);
   if (elements > std::numeric_limits<int64_t>::max() / width)
     return Invalid("Tensor byte size overflows");
   return xla::ShapeUtil::MakeShape(Type(s.dtype), {s.dims, static_cast<size_t>(s.rank)});
@@ -94,6 +121,13 @@ absl::Status ExportShape(const xla::Shape& s, ox_shape* out) {
     case xla::F64: out->dtype = OX_F64; break;
     case xla::S32: out->dtype = OX_S32; break;
     case xla::S64: out->dtype = OX_S64; break;
+    case xla::PRED: out->dtype = OX_PRED; break;
+    case xla::S8: out->dtype = OX_S8; break;
+    case xla::U8: out->dtype = OX_U8; break;
+    case xla::S16: out->dtype = OX_S16; break;
+    case xla::U16: out->dtype = OX_U16; break;
+    case xla::F16: out->dtype = OX_F16; break;
+    case xla::BF16: out->dtype = OX_BF16; break;
     default: return Invalid("Unsupported element type");
   }
   out->rank = s.dimensions().size();
@@ -118,7 +152,7 @@ void Destroy(int kind, void* handle) {
     case OX_CLIENT: delete static_cast<Client*>(handle); break;
     case OX_BUILDER: delete static_cast<BuilderRef*>(handle); break;
     case OX_OP: delete static_cast<Op*>(handle); break;
-    case OX_COMPUTATION: delete static_cast<xla::XlaComputation*>(handle); break;
+    case OX_COMPUTATION: delete static_cast<Computation*>(handle); break;
     case OX_BUFFER: delete static_cast<Buffer*>(handle); break;
     case OX_EXECUTABLE: delete static_cast<Executable*>(handle); break;
   }
@@ -127,6 +161,48 @@ int ClientCreate(void** out) {
   return Guard([&]() -> absl::Status {
     TRY(client, xla::GetXlaPjrtCpuClient(xla::CpuClientOptions()));
     *out = new Client(std::move(client));
+    return absl::OkStatus();
+  });
+}
+int GpuCreate(const char* plugin, int device, float fraction, int preallocate, void** out) {
+  return Guard([&]() -> absl::Status {
+    // The PJRT plugin registry is process-wide and is not thread safe. Keep
+    // registration, initialization and client creation under the same lock.
+    static std::mutex mutex;
+    static std::string registered_path;
+    static bool initialized = false;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (registered_path.empty()) {
+      auto loaded = pjrt::LoadPjrtPlugin("cuda", plugin);
+      if (!loaded.ok()) return loaded.status();
+      registered_path = plugin;
+    } else if (registered_path != plugin) {
+      return Invalid("A different CUDA PJRT plugin is already registered");
+    }
+    if (!initialized) {
+      CHECK_STATUS(pjrt::InitializePjrtPlugin("cuda"));
+      initialized = true;
+    }
+    if (device < 0 || !(fraction > 0 && fraction <= 1))
+      return Invalid("Invalid GPU device or memory fraction");
+    TRY(client, xla::GetCApiClient("cuda", {
+        {"visible_devices", std::vector<int64_t>{device}},
+        {"preallocate", preallocate != 0}, {"memory_fraction", fraction}}));
+    if (client->platform_name() != "cuda" && client->platform_name() != "CUDA")
+      return Invalid("The PJRT plugin did not create a CUDA client");
+    if (client->addressable_devices().size() != 1 ||
+        client->addressable_devices()[0]->local_hardware_id().value() != device)
+      return Invalid("The selected CUDA device is not available");
+    *out = new Client(std::move(client));
+    return absl::OkStatus();
+  });
+}
+int ClientInfo(void* client, char* platform, char* device, size_t size) {
+  return Guard([&]() -> absl::Status {
+    const auto& c = *static_cast<Client*>(client);
+    if (c->addressable_devices().empty()) return Invalid("Client has no addressable device");
+    std::snprintf(platform, size, "%s", std::string(c->platform_name()).c_str());
+    std::snprintf(device, size, "%s", std::string(c->addressable_devices()[0]->device_kind()).c_str());
     return absl::OkStatus();
   });
 }
@@ -142,7 +218,7 @@ int BufferCreate(void* client, const ox_shape* s, const void* data, size_t bytes
     if (bytes != static_cast<size_t>(xla::ShapeUtil::ByteSizeOf(shape)))
       return Invalid("Host data size does not match its shape");
     const auto& c = *static_cast<Client*>(client);
-    if (c->addressable_devices().empty()) return Invalid("Client has no addressable CPU device");
+    if (c->addressable_devices().empty()) return Invalid("Client has no addressable device");
     TRY(memory, c->addressable_devices()[0]->default_memory_space());
     TRY(buffer, c->BufferFromHostBuffer(data, shape.element_type(), shape.dimensions(),
         std::nullopt, xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
@@ -210,6 +286,16 @@ int Binary(int operation, void* lhs, void* rhs, void** out) {
       case OX_MIN: value = xla::Min(a.value, b.value); break;
       case OX_MAX: value = xla::Max(a.value, b.value); break;
       case OX_DOT: value = xla::Dot(a.value, b.value); break;
+      case OX_EQ: value = xla::Eq(a.value, b.value); break;
+      case OX_NE: value = xla::Ne(a.value, b.value); break;
+      case OX_LT: value = xla::Lt(a.value, b.value); break;
+      case OX_LE: value = xla::Le(a.value, b.value); break;
+      case OX_GT: value = xla::Gt(a.value, b.value); break;
+      case OX_GE: value = xla::Ge(a.value, b.value); break;
+      case OX_AND: value = xla::And(a.value, b.value); break;
+      case OX_OR: value = xla::Or(a.value, b.value); break;
+      case OX_XOR: value = xla::Xor(a.value, b.value); break;
+      case OX_POW: value = xla::Pow(a.value, b.value); break;
       default: return Invalid("Unknown binary operation");
     }
     return SaveOp(a.builder, value, out);
@@ -227,9 +313,29 @@ int Unary(int operation, void* operand, void** out) {
       case OX_TANH: value = xla::Tanh(a.value); break;
       case OX_SQRT: value = xla::Sqrt(a.value); break;
       case OX_ABS: value = xla::Abs(a.value); break;
+      case OX_SIN: value = xla::Sin(a.value); break;
+      case OX_COS: value = xla::Cos(a.value); break;
+      case OX_NOT: value = xla::Not(a.value); break;
+      case OX_EXPM1: value = xla::Expm1(a.value); break;
+      case OX_LOG1P: value = xla::Log1p(a.value); break;
+      case OX_RSQRT: value = xla::Rsqrt(a.value); break;
+      case OX_ERF: value = xla::Erf(a.value); break;
+      case OX_ZEROS_LIKE: value = xla::ZerosLike(a.value); break;
+      case OX_ONES_LIKE: value = xla::FullLike(a.value, 1); break;
       default: return Invalid("Unknown unary operation");
     }
     return SaveOp(a.builder, value, out);
+  });
+}
+int Select(void* mask, void* when_true, void* when_false, void** out) {
+  return Guard([&]() -> absl::Status {
+    auto& p = *static_cast<Op*>(mask);
+    auto& a = *static_cast<Op*>(when_true);
+    auto& b = *static_cast<Op*>(when_false);
+    if (p.builder != a.builder || p.builder != b.builder)
+      return Invalid("Select operands belong to different builders");
+    CHECK_STATUS(Active(p.builder));
+    return SaveOp(p.builder, xla::Select(p.value, a.value, b.value), out);
   });
 }
 int Reshape(void* operand, int rank, const int64_t* dims, void** out) {
@@ -302,14 +408,28 @@ int ComputationBuild(void* const* roots, int count, int tuple, void** out) {
     auto root = tuple ? xla::Tuple(&b->value, values) : values[0];
     TRY(computation, b->value.Build(root));
     b->built = true;
-    *out = new xla::XlaComputation(std::move(computation));
+    *out = new Computation(std::move(computation));
+    return absl::OkStatus();
+  });
+}
+int HloText(void* computation, const char** out) {
+  return Guard([&]() -> absl::Status {
+    auto* c = static_cast<Computation*>(computation);
+    std::lock_guard<std::mutex> lock(c->mutex);
+    if (c->hlo.empty()) {
+      const auto& proto = c->value.proto();
+      TRY(config, xla::HloModule::CreateModuleConfigFromProto(proto, xla::DebugOptions()));
+      TRY(module, xla::HloModule::CreateFromProto(proto, config));
+      c->hlo = module->ToString();
+    }
+    *out = c->hlo.c_str();
     return absl::OkStatus();
   });
 }
 int Compile(void* client, void* computation, void** out) {
   return Guard([&]() -> absl::Status {
     const auto& c = *static_cast<Client*>(client);
-    const auto& computation_value = *static_cast<xla::XlaComputation*>(computation);
+    const auto& computation_value = static_cast<Computation*>(computation)->value;
     TRY(shape, computation_value.GetProgramShape());
     TRY(executable, c->CompileAndLoad(computation_value, xla::CompileOptions()));
     if (executable->addressable_devices().size() != 1) return Invalid("Only single-device execution is supported");
@@ -356,7 +476,7 @@ int Execute(void* executable, void* const* arguments, int count, void** outputs)
     std::vector<std::unique_ptr<Buffer>> owned;
     for (auto& result : results[0]) {
       CHECK_STATUS(result->GetReadyFuture().Await());
-      owned.push_back(std::make_unique<Buffer>(Buffer{e->client, std::move(result)}));
+      owned.push_back(std::make_unique<Buffer>(e->client, std::move(result)));
     }
     for (size_t i = 0; i < owned.size(); ++i) outputs[i] = owned[i].release();
     return absl::OkStatus();
@@ -364,10 +484,10 @@ int Execute(void* executable, void* const* arguments, int count, void** outputs)
 }
 
 const ox_api api = {
-    sizeof(ox_api), Error, Destroy, ClientCreate, ClientDeviceCount,
+    sizeof(ox_api), Error, Destroy, ClientCreate, GpuCreate, ClientInfo, ClientDeviceCount,
     BufferCreate, BufferShape, BufferCopy, BuilderCreate, Parameter, Constant,
-    Binary, Unary, Reshape, Transpose, Broadcast, ReduceSum, Convert, OpShape,
-    ComputationBuild, Compile, ExecutableCounts, ExecutableOutputShape, Execute};
+    Binary, Unary, Select, Reshape, Transpose, Broadcast, ReduceSum, Convert, OpShape,
+    ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute};
 }  // namespace
 
 extern "C" const ox_api* ocaml_openxla_get_api(int version) {

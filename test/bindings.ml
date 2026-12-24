@@ -137,6 +137,119 @@ let constant_and_empty client =
   let result = Executable.run executable [|Buffer.of_bigarray client (f32 [||])|] in
   check32 result.(0) [||]
 
+let predicates client =
+  let flags bits = genarray_of_array1 (Array1.of_array char c_layout (Array.map Char.chr bits)) in
+  let builder = Builder.create "predicates" in
+  expect_error (fun () -> ignore (Buffer.of_bigarray client (flags [|2|])));
+  expect_error (fun () -> ignore (Op.constant builder (flags [|255|])));
+  let mask = Op.parameter builder ~index:0 (Shape.create Pred [|3|]) in
+  let x = Op.parameter builder ~index:1 (Shape.create F64 [|3|]) in
+  let zero = Op.zeros_like x in
+  let negative = Op.lt x zero in
+  let selected = Op.select ~mask ~on_true:x ~on_false:zero in
+  let whole = Op.select ~mask:(Op.scalar_pred builder true) ~on_true:x ~on_false:zero in
+  let computation = Computation.tuple
+    [|Op.eq x zero; Op.ne x zero; negative; Op.le x zero; Op.gt x zero; Op.ge x zero;
+      Op.bit_and mask negative; Op.bit_or mask negative; Op.bit_xor mask negative;
+      Op.bit_not mask; selected; whole; Op.convert mask S32|] in
+  let executable = Executable.compile client computation in
+  let input = Buffer.of_bigarray client (flags [|0; 1; 1|]) in
+  let values = Buffer.of_bigarray client (f64 [|-2.; 0.; 4.|]) in
+  let results = Executable.run executable [|input; values|] in
+  Array.iteri (fun i expected ->
+    assert (Shape.element_type (Buffer.shape results.(i)) = Pred);
+    let a = array1_of_genarray (Buffer.to_bigarray results.(i) ~kind:char) in
+    Array.iteri (fun j bit -> assert (Char.code a.{j} = bit)) expected)
+    [|[|0;1;0|]; [|1;0;1|]; [|1;0;0|]; [|1;1;0|]; [|0;0;1|]; [|0;1;1|];
+      [|0;0;0|]; [|1;1;1|]; [|1;1;1|]; [|1;0;0|]|];
+  expect_error (fun () -> ignore (Buffer.to_bigarray input ~kind:int8_unsigned));
+  let check_floats index expected =
+    let actual = array1_of_genarray (Buffer.to_bigarray results.(index) ~kind:float64) in
+    Array.iteri (fun i v -> close actual.{i} v) expected
+  in
+  check_floats 10 [|0.; 0.; 4.|];
+  check_floats 11 [|-2.; 0.; 4.|];
+  let ints = array1_of_genarray (Buffer.to_bigarray results.(12) ~kind:int32) in
+  assert (ints.{0} = 0l && ints.{1} = 1l && ints.{2} = 1l)
+
+let narrow_integers client =
+  let check kind dtype values =
+    let input = Buffer.of_bigarray client (genarray_of_array1 (Array1.of_array kind c_layout values)) in
+    assert (Element_type.of_kind kind = dtype);
+    let builder = Builder.create "integer" in
+    let x = Op.parameter builder ~index:0 (Buffer.shape input) in
+    let program = Computation.tuple [|Op.bit_not (Op.bit_not x); Op.convert x S32|] in
+    let output = Executable.run (Executable.compile client program) [|input|] in
+    let original = array1_of_genarray (Buffer.to_bigarray output.(0) ~kind) in
+    let widened = array1_of_genarray (Buffer.to_bigarray output.(1) ~kind:int32) in
+    Array.iteri (fun i n ->
+      assert (original.{i} = n && widened.{i} = Int32.of_int n)) values
+  in
+  check int8_signed S8 [|-128; 0; 127|];
+  check int8_unsigned U8 [|0; 128; 255|];
+  check int16_signed S16 [|-32768; 0; 32767|];
+  check int16_unsigned U16 [|0; 32768; 65535|]
+
+let half_precision client =
+  let bits = genarray_of_array1 (Array1.of_array int16_unsigned c_layout [|0x3f80; 0xc020|]) in
+  let input = Buffer.of_bf16_bits client bits in
+  let builder = Builder.create "half_precision" in
+  let x = Op.parameter builder ~index:0 (Shape.create BF16 [|2|]) in
+  let doubled = Op.add x (Op.constant_bf16_bits builder bits) in
+  let half = Op.convert doubled F16 in
+  let program = Computation.tuple [|doubled; half; Op.convert half F32|] in
+  let result = Executable.run (Executable.compile client program) [|input|] in
+  assert (Shape.element_type (Buffer.shape result.(1)) = F16);
+  let host = Buffer.to_bigarray result.(1) ~kind:float16 in
+  let input16 = Buffer.of_bigarray client host in
+  let b = Builder.create "float16" in
+  let x = Op.parameter b ~index:0 (Buffer.shape input16) in
+  let add = Computation.build (Op.add x (Op.constant b host)) in
+  let out = Executable.run (Executable.compile client add) [|input16|] in
+  let f16 = array1_of_genarray (Buffer.to_bigarray out.(0) ~kind:float16) in
+  close f16.{0} 4.; close f16.{1} (-10.);
+  check32 result.(2) [|2.; -5.|];
+  let bits = array1_of_genarray (Buffer.to_bf16_bits result.(0)) in
+  assert (bits.{0} = 0x4000 && bits.{1} = 0xc0a0);
+  expect_error (fun () -> ignore (Buffer.to_bigarray result.(0) ~kind:int16_unsigned));
+  expect_error (fun () -> ignore (Buffer.to_bf16_bits result.(1)))
+
+let math client =
+  let builder = Builder.create "math" in
+  let x = Op.parameter builder ~index:0 (Shape.create F32 [|3|]) in
+  let results = Computation.tuple
+    [|Op.sin x; Op.cos x; Op.expm1 x; Op.log1p x; Op.rsqrt x; Op.erf x;
+      Op.pow x (Op.scalar_f32 builder 2.)|] in
+  let values = [|0.25; 1.; 2.|] in
+  let result = Executable.run (Executable.compile client results)
+    [|Buffer.of_bigarray client (f32 values)|] in
+  Array.iteri (fun i f -> check32 result.(i) (Array.map f values))
+    [|sin; cos; expm1; log1p; (fun x -> 1. /. sqrt x); Float.erf; (fun x -> x *. x)|]
+
+let fox_graph client =
+  let b = Builder.create "fox" in
+  let a = Op.parameter b ~index:0 (Shape.create F64 [|3; 2|]) in
+  let v = Op.parameter b ~index:1 (Shape.create F64 [|2|]) in
+  let logits = Op.matmul a v in
+  let totals = Op.reduce_sum ~keep_dims:true a ~axes:[|-1|] in
+  let program = Computation.tuple [|Op.sigmoid logits; totals; Op.transpose a [|1; 0|]|] in
+  let hlo = Computation.to_hlo_text program in
+  assert (String.starts_with ~prefix:"HloModule fox" hlo);
+  assert (Computation.to_hlo_text program = hlo);
+  let matrix = genarray_of_array2 (Array2.of_array float64 c_layout
+    [|[|-1000.; 1.|]; [|0.; 2.|]; [|1000.; 3.|]|]) in
+  let result = Executable.run (Executable.compile client program)
+    [|Buffer.of_bigarray client matrix; Buffer.of_bigarray client (f64 [|1.; 0.|])|] in
+  let host i = Buffer.to_bigarray result.(i) ~kind:float64 in
+  let p = array1_of_genarray (host 0) and s = array2_of_genarray (host 1) in
+  let t = array2_of_genarray (host 2) in
+  assert (Shape.dims (Buffer.shape result.(1)) = [|3; 1|]);
+  Array.iteri (fun i y -> close p.{i} y) [|0.; 0.5; 1.|];
+  Array.iteri (fun i y -> close s.{i,0} y) [|-999.; 2.; 1003.|];
+  for i = 0 to 2 do
+    for j = 0 to 1 do close t.{j,i} (Genarray.get matrix [|i; j|]) done
+  done
+
 let invalid_graphs () =
   let dims = [|2; 3|] in
   let s = Shape.create Element_type.F32 dims in
@@ -151,6 +264,9 @@ let invalid_graphs () =
   let a = Builder.create "a" and b = Builder.create "b" in
   let x = Op.scalar_f32 a 1. and y = Op.scalar_f32 b 2. in
   expect_error (fun () -> ignore (Op.add x y));
+  expect_error (fun () -> ignore (Op.select ~mask:(Op.scalar_pred a false) ~on_true:x ~on_false:y));
+  expect_error (fun () -> ignore (Op.sigmoid (Op.scalar_s32 a 1l)));
+  expect_error (fun () -> ignore (Op.reduce_sum (Op.scalar_pred a true) ~axes:[||]));
   expect_error (fun () -> ignore (Computation.tuple [|x; y|]));
   expect_error (fun () -> ignore (Computation.tuple [||]));
   let builder = Builder.create "axes" in
@@ -158,6 +274,8 @@ let invalid_graphs () =
   expect_error (fun () -> ignore (Op.transpose x [|0; 0|]));
   expect_error (fun () -> ignore (Op.transpose x [|2; 0|]));
   expect_error (fun () -> ignore (Op.reduce_sum x ~axes:[|0; 0|]));
+  expect_error (fun () -> ignore (Op.reduce_sum x ~axes:[|1; -1|]));
+  expect_error (fun () -> ignore (Op.reduce_sum x ~axes:[|-3|]));
   expect_error (fun () -> ignore (Op.broadcast_in_dim x ~dims:[|2; 2; 3|] ~axes:[|2; 1|]));
   let bad = Builder.create "incompatible" in
   let p = Op.parameter bad ~index:0 (Shape.create Element_type.F32 [|2|]) in
@@ -184,6 +302,16 @@ let[@inline never] make_independent_output () =
   let executable, input, client = make_retained_client () in
   (Executable.run executable [|input; input|]).(0), weak executable, client
 
+let concurrent_runs executable input =
+  let errors = Array.make 4 None in
+  let threads = Array.init 4 (fun index -> Thread.create (fun () ->
+    try for _ = 1 to 10 do
+      check32 (Executable.run executable [|input; input|]).(0) [|2.; 4.; 6.|];
+      Gc.full_major ()
+    done with exn -> errors.(index) <- Some exn) ()) in
+  Array.iter Thread.join threads;
+  Array.iter (function None -> () | Some exn -> raise exn) errors
+
 let lifetimes_and_threads () =
   let operation, builder = make_retained_builder () in
   Gc.compact ();
@@ -196,18 +324,22 @@ let lifetimes_and_threads () =
   let executable, input, client_reference = make_retained_client () in
   Gc.compact ();
   assert (Weak.get client_reference 0 = None);
-  let errors = Array.make 4 None in
-  let threads = Array.init 4 (fun index -> Thread.create (fun () ->
-    try for _ = 1 to 10 do
-      check32 (Executable.run executable [|input; input|]).(0) [|2.; 4.; 6.|];
-      Gc.full_major ()
-    done with exn -> errors.(index) <- Some exn) ()) in
-  Array.iter Thread.join threads;
-  Array.iter (function None -> () | Some exn -> raise exn) errors;
+  concurrent_runs executable input;
   let output, executable_reference, client_reference = make_independent_output () in
   Gc.compact ();
   assert (Weak.get executable_reference 0 = None && Weak.get client_reference 0 = None);
   check32 output [|2.; 4.; 6.|]
+
+let cross_backend gpu =
+  let b = Builder.create "shared_computation" in
+  let x = Op.parameter b ~index:0 (Shape.create F32 [|3|]) in
+  let program = Computation.build (Op.add x x) in
+  let input client = Buffer.of_bigarray client (f32 [|1.; 2.; 3.|]) in
+  let cpu = Client.cpu () in
+  let run client = (Executable.run (Executable.compile client program) [|input client|]).(0) in
+  let expected = host32 (run cpu) in
+  check32 (run gpu) (Array.init 3 (fun i -> expected.{i}));
+  concurrent_runs (add_program gpu) (input gpu)
 
 let () =
   if Array.length Sys.argv > 1 && Sys.argv.(1) = "--missing-backend" then (
@@ -217,6 +349,10 @@ let () =
     expect_error (fun () -> Backend.load "/does/not/exist/libopenxla.so");
     expect_error (fun () -> Backend.load "libc.so.6");
     Backend.load (Sys.getenv "OPENXLA_LIBRARY");
+    expect_error (fun () -> ignore (Client.gpu ~plugin:"/does/not/exist/plugin.so" ()));
+    expect_error (fun () -> ignore (Client.gpu ~device:(-1) ()));
+    expect_error (fun () -> ignore (Client.gpu ~memory_fraction:nan ()));
+    expect_error (fun () -> ignore (Client.gpu ~memory_fraction:1.1 ()));
     ignore (Client.cpu ());
     expect_error (fun () -> Backend.load "/different/backend.so");
     print_endline "Loader errors: passed")
@@ -224,7 +360,17 @@ let () =
     vector_add (Client.cpu ());
     print_endline "Bytecode bindings: passed")
   else (
-    let client = Client.cpu () in
+    let gpu = Array.length Sys.argv > 1 && Sys.argv.(1) = "--gpu" in
+    let client =
+      if gpu then (
+        let device = if Array.length Sys.argv > 2 then int_of_string Sys.argv.(2) else 0 in
+        let client = Client.gpu ~device ~memory_fraction:0.1 () in
+        assert (String.lowercase_ascii (Client.platform_name client) = "cuda");
+        assert (Client.device_count client = 1);
+        client)
+      else Client.cpu ()
+    in
+    Printf.printf "Running on %s (%s)\n%!" (Client.platform_name client) (Client.device_kind client);
     assert (Client.device_count client >= 1);
     let tests = [
       "vector addition and executable reuse", (fun () -> vector_add client);
@@ -232,7 +378,16 @@ let () =
       "broadcasts and arithmetic", (fun () -> broadcasts_and_unary client);
       "integer precision and scalars", (fun () -> integers_and_scalars client);
       "constants and empty tensors", (fun () -> constant_and_empty client);
+      "comparisons, predicates and selection", (fun () -> predicates client);
+      "signed and unsigned integers", (fun () -> narrow_integers client);
+      "float16 and bfloat16", (fun () -> half_precision client);
+      "math functions", (fun () -> math client);
+      "Fox-style graph and HLO", (fun () -> fox_graph client);
       "invalid graphs", invalid_graphs;
       "native lifetimes and concurrent execution", lifetimes_and_threads
     ] in
+    let tests =
+      if gpu then ("cross-backend compilation and GPU concurrency", fun () -> cross_backend client) :: tests
+      else tests
+    in
     List.iter (fun (name, run) -> run (); Printf.printf "%s: passed\n%!" name) tests)

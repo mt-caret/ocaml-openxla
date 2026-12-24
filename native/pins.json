@@ -1,6 +1,3 @@
 {
-  "xla_commit": "25f63e49ed7293224653c586f8542d587f1db061",
-  "xla_sha256": "70d4671679f2988116eafe895eeaf22eab200ec6867c97968aba72db42a8d23d",
-  "bazel_version": "8.8.2",
   "bazel_sha256": "bf463ba0f5f782e8fe31071bd2b821c2f6a27f03e5bb62f0879e88cbf3656e04"
 }

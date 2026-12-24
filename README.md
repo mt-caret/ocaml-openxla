@@ -1,54 +1,41 @@
 # ocaml-openxla
 
-OCaml bindings to [OpenXLA](https://openxla.org/), with XLA built from source
-through Dune and Bazel.
+Build [OpenXLA](https://openxla.org/) computations in OCaml, compile them
+for a CPU or an NVIDIA GPU, and run them on Bigarray data. Dune builds XLA
+from the source pinned in [vendor/openxla](vendor/openxla).
 
-Build computations with parameters and constants, compile them for the CPU,
-and run them on Bigarray data. The API includes arithmetic, matrix
-multiplication, reshaping, broadcasting, transposition, and sum reductions.
-It supports `float32`, `float64`, `int32`, and `int64` tensors.
-
-This is an early library: Linux x86-64, one CPU device per computation, and
-static shapes. GPU support and compatibility with the original `ocaml-xla` API
-are not implemented.
+The [API](lib/openxla.mli) covers arithmetic, comparisons, masking, matrix
+products, reshaping, broadcasting, transposition, reductions, and conversions.
+It supports predicates, signed and unsigned 8- and 16-bit integers, signed
+32- and 64-bit integers, float16, bfloat16, float32, and float64.
 
 ## Build
 
-Requires OCaml 4.14+, Dune 3.1+, Python 3.12+, a C compiler, curl, and Bubblewrap
-with permission to create a network namespace. The first build is substantial;
-allow plenty of disk space (the prepared dependencies alone occupy about 16 GB).
+This early release targets Linux x86-64, static shapes, and one device per
+computation. Use a Git clone and the [locked OxCaml 5.4.0+ox setup](docs/building.md#ocaml-toolchain).
+The native build needs Git, Python 3.9+, tar, curl, a C compiler, Bubblewrap with
+network namespace support, and substantial disk space.
 
 ```sh
-# Download pinned sources and build tools once.
-python3 tools/prepare.py --work-dir /tmp/ocaml-openxla-deps
-
-# Compile XLA and the OCaml library; compilation needs no network access.
-dune build
+python3 tools/prepare.py   # One-time setup with network access
+dune build                # Compiles offline
 dune runtest
-
 dune exec examples/vector_add.exe
 # [5; 7; 9]
 ```
 
-Bazel currently uses up to 100 jobs. See [build instructions](docs/building.md)
-for configuration, installation, and optional compilation caching.
+See the [build guide](docs/building.md) for installation, caching, and
+[optional CUDA support](docs/building.md#cuda).
 
 ## Use
 
-Add `openxla` to your Dune library dependencies:
-
-```lisp
-(executable
- (name main)
- (libraries openxla))
-```
-
-A computation is compiled once and can be run with different input buffers:
+Add `openxla` to your Dune library dependencies. Compile once and reuse the
+executable with new input buffers.
 
 ```ocaml
 open Openxla
 
-let client = Client.cpu ()
+let client = Client.cpu ()  (* or Client.gpu () with the CUDA plugin *)
 let builder = Builder.create "add"
 let shape = Shape.create Element_type.F32 [|3|]
 let x = Op.parameter builder ~index:0 shape
@@ -57,13 +44,12 @@ let executable = Executable.compile client (Computation.build (Op.add x y))
 ```
 
 Use `Buffer.of_bigarray`, `Executable.run`, and `Buffer.to_bigarray` to supply
-inputs and read results. See the [complete example](examples/vector_add.ml)
-and [API reference](lib/openxla.mli). Native resources are managed by the GC;
-input buffers and compiled executables can be reused.
+inputs and read results. See the [complete example](examples/vector_add.ml).
+Native resources are managed by the GC.
 
 ## License
 
 MIT. This project grew out of a source-build experiment in
 [ocaml-xla](https://github.com/mt-caret/ocaml-xla), originally developed by
 [Laurent Mazare](https://github.com/LaurentMazare/ocaml-xla).
-Downloaded dependencies retain their respective licenses.
+Dependencies retain their respective licenses.

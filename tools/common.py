@@ -1,15 +1,18 @@
-"""Shared configuration for the isolated Linux x86-64 build experiment."""
+"""Shared configuration for the Linux x86-64 build drivers."""
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 
 # Do not resolve symlinks: Dune's symlink sandbox must remain the working root.
 ROOT = Path(__file__).absolute().parent.parent
 NATIVE = ROOT / "native"
+OPENXLA = ROOT / "vendor" / "openxla"
 TARGET = "//ocaml_openxla:libopenxla.so"
+CUDA_TARGET = "//xla/pjrt/c:pjrt_c_api_gpu_plugin.so"
 
 
 def read_json(name):
@@ -42,11 +45,43 @@ def environment(work):
     }
 
 
-def bazel_command(bazel, work, command):
+def dependency_digest():
+    """Include upstream Bazel configuration, dependency rules and patches."""
+    paths = [*OPENXLA.glob("*.bazelrc"), *OPENXLA.glob("workspace*.bzl"),
+             *OPENXLA.glob("requirements_lock*.txt"),
+             *(OPENXLA / "third_party").rglob("*")]
+    h = hashlib.sha256()
+    for path in sorted(paths):
+        relative = path.relative_to(OPENXLA)
+        # Dune omits dot-directories such as third_party/tsl/.github.
+        if path.is_file() and not any(p.startswith(".") for p in relative.parts[:-1]):
+            h.update(relative.as_posix().encode() + b"\0")
+            h.update(bytes.fromhex(digest(path)))
+    return h.hexdigest()
+
+
+def manifest(cuda):
+    if not (OPENXLA / ".bazelversion").is_file():
+        raise SystemExit("Run git submodule update --init vendor/openxla first.")
+    flags = read_json("build-flags.json")
+    if cuda:
+        flags += read_json("cuda-flags.json")
+    pins = read_json("pins.json")
+    pins["bazel_version"] = (OPENXLA / ".bazelversion").read_text().strip()
+    pins["module_sha256"] = digest(OPENXLA / "MODULE.bazel")
+    result = {"pins": pins, "flags": flags,
+              "dependencies_sha256": dependency_digest(),
+              "target": CUDA_TARGET if cuda else TARGET}
+    if not cuda:
+        result["build_file_sha256"] = digest(NATIVE / "BUILD.bazel")
+    return result
+
+
+def bazel_command(bazel, work, command, config):
     return [str(bazel), "--batch", "--nosystem_rc", "--nohome_rc",
             "--output_user_root=" + str(work / "bazel-state"), command,
             "--vendor_dir=" + str(work / "vendor"),
-            *read_json("build-flags.json")]
+            *config["flags"]]
 
 
 def run(command, **kwargs):
@@ -54,8 +89,14 @@ def run(command, **kwargs):
     subprocess.run(command, check=True, **kwargs)
 
 
+def copy_source(source):
+    # Bazel creates output links and a module lockfile. Keep the submodule
+    # and Dune's read-only inputs untouched.
+    shutil.copytree(OPENXLA, source, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns(".git", "bazel-*", "MODULE.bazel.lock"))
+
+
 def overlay_adapter(source):
-    import shutil
     destination = source / "ocaml_openxla"
     destination.mkdir(exist_ok=True)
     for name in ("BUILD.bazel", "openxla.cc", "openxla.h"):

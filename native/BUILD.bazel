@@ -8,9 +8,12 @@ cc_binary(
     deps = [
         "//xla/hlo/builder:xla_builder",
         "//xla/hlo/builder/lib:constants",
+        "//xla/hlo/ir:hlo",
         "//xla:literal",
         "//xla:shape_util",
         "//xla/pjrt:pjrt_client",
+        "//xla/pjrt:pjrt_api",
+        "//xla/pjrt/c_api_client:pjrt_c_api_client",
         "//xla/pjrt:pjrt_executable",
         "//xla/pjrt/plugin/xla_cpu:cpu_client_options",
         "//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",

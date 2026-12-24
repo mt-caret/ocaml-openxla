@@ -2,6 +2,7 @@
  (targets libopenxla.so build-report.json)
  (deps ../tools/build.py ../tools/common.py pins.json build-flags.json
        BUILD.bazel openxla.cc openxla.h
+       (source_tree ../vendor/openxla)
        ../prepared/bundle.tar ../prepared/bazel
        (sandbox always))
  (action (run python3 ../tools/build.py)))
@@ -14,3 +15,24 @@
  (section stublibs)
  (package openxla)
  (files libopenxla.so))
+
+(rule
+ (enabled_if (= %{profile} cuda))
+ (targets pjrt_c_api_gpu_plugin.so cuda-build-report.json)
+ (deps ../tools/build.py ../tools/common.py pins.json build-flags.json cuda-flags.json
+       (source_tree ../vendor/openxla)
+       ../prepared/cuda/bundle.tar ../prepared/cuda/bazel
+       (sandbox always))
+ (action (run python3 ../tools/build.py --cuda)))
+
+(alias
+ (name cuda)
+ (enabled_if (= %{profile} cuda))
+ (deps pjrt_c_api_gpu_plugin.so cuda-build-report.json))
+
+(install
+ (enabled_if (= %{profile} cuda))
+ (section stublibs)
+ (package openxla)
+ ; Dune's @all collects literal install paths even in a disabled stanza.
+ (files (glob_files pjrt_c_api_gpu_plugin.so)))

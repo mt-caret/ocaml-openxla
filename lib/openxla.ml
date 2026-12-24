@@ -3,47 +3,27 @@ open Bigarray
 exception Error of string
 let () = Callback.register_exception "ocaml_openxla.error" (Error "")
 
-module Raw = struct
-  type client
-  type buffer
-  type builder
-  type op
-  type computation
-  type executable
-  external load : string -> unit = "caml_ox_load"
-  external client : unit -> client = "caml_ox_client"
-  external device_count : client -> int = "caml_ox_device_count"
-  external buffer : client -> ('a, 'b, c_layout) Genarray.t -> buffer = "caml_ox_buffer"
-  external buffer_shape : buffer -> int * int array = "caml_ox_buffer_shape"
-  external buffer_copy : buffer -> ('a, 'b, c_layout) Genarray.t -> unit = "caml_ox_buffer_copy"
-  external builder : string -> builder = "caml_ox_builder"
-  external parameter : builder -> int -> int array -> int -> string -> op = "caml_ox_parameter"
-  external constant : builder -> ('a, 'b, c_layout) Genarray.t -> op = "caml_ox_constant"
-  external binary : int -> op -> op -> op = "caml_ox_binary"
-  external unary : int -> op -> op = "caml_ox_unary"
-  external reshape : op -> int array -> op = "caml_ox_reshape"
-  external transpose : op -> int array -> op = "caml_ox_transpose"
-  external broadcast : op -> int array -> int array -> op = "caml_ox_broadcast"
-  external reduce_sum : op -> int array -> op = "caml_ox_reduce_sum"
-  external convert : op -> int -> op = "caml_ox_convert"
-  external op_shape : op -> int * int array = "caml_ox_op_shape"
-  external computation : op array -> bool -> computation = "caml_ox_computation"
-  external compile : client -> computation -> executable = "caml_ox_compile"
-  external execute : executable -> buffer array -> buffer array = "caml_ox_execute"
-end
-
 module Backend = struct let load = Raw.load end
 
 module Element_type = struct
-  type t = F32 | F64 | S32 | S64
-  let of_kind : type a b. (a, b) kind -> t = function
-    | Float32 -> F32 | Float64 -> F64 | Int32 -> S32 | Int64 -> S64
-    | _ -> invalid_arg "Openxla: supported Bigarray kinds are float32, float64, int32 and int64"
-  let to_string = function F32 -> "f32" | F64 -> "f64" | S32 -> "s32" | S64 -> "s64"
-  let to_int = function F32 -> 0 | F64 -> 1 | S32 -> 2 | S64 -> 3
+  type t = F32 | F64 | S32 | S64 | Pred | S8 | U8 | S16 | U16 | F16 | BF16
+  let to_string = function
+    | F32 -> "f32" | F64 -> "f64" | S32 -> "s32" | S64 -> "s64"
+    | Pred -> "pred" | S8 -> "s8" | U8 -> "u8" | S16 -> "s16" | U16 -> "u16"
+    | F16 -> "f16" | BF16 -> "bf16"
+  let width = function
+    | Pred | S8 | U8 -> 1
+    | S16 | U16 | F16 | BF16 -> 2
+    | F32 | S32 -> 4
+    | F64 | S64 -> 8
+  let to_int = function
+    | F32 -> 0 | F64 -> 1 | S32 -> 2 | S64 -> 3 | Pred -> 4
+    | S8 -> 5 | U8 -> 6 | S16 -> 7 | U16 -> 8 | F16 -> 9 | BF16 -> 10
   let of_int = function
-    | 0 -> F32 | 1 -> F64 | 2 -> S32 | 3 -> S64
+    | 0 -> F32 | 1 -> F64 | 2 -> S32 | 3 -> S64 | 4 -> Pred
+    | 5 -> S8 | 6 -> U8 | 7 -> S16 | 8 -> U16 | 9 -> F16 | 10 -> BF16
     | _ -> raise (Error "Unsupported element type returned by backend")
+  let of_kind kind = of_int (Raw.element_type kind)
 end
 
 let check_dims dims =
@@ -58,7 +38,7 @@ module Shape = struct
   type t = { element_type : Element_type.t; dims : int array }
   let create element_type dims =
     let elements = check_dims dims in
-    let bytes = match element_type with Element_type.F32 | S32 -> 4 | F64 | S64 -> 8 in
+    let bytes = Element_type.width element_type in
     if elements > max_int / bytes then invalid_arg "Openxla: tensor byte size overflows";
     { element_type; dims = Array.copy dims }
   let element_type t = t.element_type
@@ -74,22 +54,35 @@ end
 module Client = struct
   type t = Raw.client
   let cpu = Raw.client
+  let gpu ?plugin ?(device = 0) ?(memory_fraction = 0.75) ?(preallocate = false) () =
+    let path = match plugin with
+      | Some "" -> invalid_arg "Openxla: empty GPU plugin path"
+      | Some path -> path
+      | None -> Option.value (Sys.getenv_opt "OPENXLA_GPU_PLUGIN") ~default:""
+    in
+    if not (memory_fraction > 0. && memory_fraction <= 1.) then
+      invalid_arg "Openxla: GPU memory fraction must be in (0, 1]";
+    Raw.gpu path device memory_fraction preallocate
+  let platform_name client = fst (Raw.client_info client)
+  let device_kind client = snd (Raw.client_info client)
   let device_count = Raw.device_count
 end
 
 module Buffer = struct
   type t = Raw.buffer
-  let of_bigarray client array =
-    ignore (Element_type.of_kind (Genarray.kind array));
-    Raw.buffer client array
+  let of_bigarray client array = Raw.buffer client array false
+  let of_bf16_bits client array = Raw.buffer client array true
   let shape t = Shape.of_raw (Raw.buffer_shape t)
-  let to_bigarray t ~kind =
+  let copy t kind ~bf16_bits =
     let s = shape t in
-    if Element_type.of_kind kind <> Shape.element_type s then
+    let expected = if bf16_bits then Element_type.BF16 else Element_type.of_kind kind in
+    if expected <> Shape.element_type s then
       invalid_arg "Openxla.Buffer.to_bigarray: kind does not match buffer element type";
     let array = Genarray.create kind c_layout (Shape.dims s) in
-    Raw.buffer_copy t array;
+    Raw.buffer_copy t array bf16_bits;
     array
+  let to_bigarray t ~kind = copy t kind ~bf16_bits:false
+  let to_bf16_bits t = copy t int16_unsigned ~bf16_bits:true
 end
 
 module Builder = struct
@@ -105,9 +98,8 @@ module Op = struct
     if index < 0 then invalid_arg "Openxla: negative parameter index";
     if String.contains name '\000' then invalid_arg "Openxla: parameter name contains NUL";
     Raw.parameter builder (Element_type.to_int (Shape.element_type shape)) (Shape.dims shape) index name
-  let constant builder array =
-    ignore (Element_type.of_kind (Genarray.kind array));
-    Raw.constant builder array
+  let constant builder array = Raw.constant builder array false
+  let constant_bf16_bits builder array = Raw.constant builder array true
   let scalar kind builder value =
     let array = Genarray.create kind c_layout [||] in
     Genarray.set array [||] value;
@@ -116,6 +108,7 @@ module Op = struct
   let scalar_f64 = scalar float64
   let scalar_s32 = scalar int32
   let scalar_s64 = scalar int64
+  let scalar_pred builder flag = scalar char builder (if flag then '\001' else '\000')
   let shape op = Shape.of_raw (Raw.op_shape op)
   let add = Raw.binary 0
   let sub = Raw.binary 1
@@ -124,12 +117,41 @@ module Op = struct
   let min = Raw.binary 4
   let max = Raw.binary 5
   let dot = Raw.binary 6
+  let matmul = dot
+  let eq = Raw.binary 7
+  let ne = Raw.binary 8
+  let lt = Raw.binary 9
+  let le = Raw.binary 10
+  let gt = Raw.binary 11
+  let ge = Raw.binary 12
+  let bit_and = Raw.binary 13
+  let bit_or = Raw.binary 14
+  let bit_xor = Raw.binary 15
+  let pow = Raw.binary 16
+  let select ~mask ~on_true ~on_false = Raw.select mask on_true on_false
   let neg = Raw.unary 0
   let exp = Raw.unary 1
   let log = Raw.unary 2
   let tanh = Raw.unary 3
   let sqrt = Raw.unary 4
   let abs = Raw.unary 5
+  let sin = Raw.unary 6
+  let cos = Raw.unary 7
+  let bit_not = Raw.unary 8
+  let expm1 = Raw.unary 9
+  let log1p = Raw.unary 10
+  let rsqrt = Raw.unary 11
+  let erf = Raw.unary 12
+  let zeros_like = Raw.unary 13
+  let ones_like = Raw.unary 14
+  let sigmoid x =
+    (match Shape.element_type (shape x) with
+     | F16 | BF16 | F32 | F64 -> ()
+     | _ -> invalid_arg "Openxla.Op.sigmoid: expected floating-point input");
+    let one = ones_like x in
+    let z = exp (neg (abs x)) in
+    select ~mask:(ge x (zeros_like x)) ~on_true:one ~on_false:z
+    |> fun numerator -> div numerator (add one z)
   let reshape op dims =
     ignore (Shape.create (Shape.element_type (shape op)) dims);
     Raw.reshape op dims
@@ -154,14 +176,24 @@ module Op = struct
     Array.iteri (fun i axis ->
       if i > 0 && axes.(i - 1) >= axis then invalid_arg "Openxla: broadcast axes must be increasing") axes;
     Raw.broadcast op dims axes
-  let reduce_sum op ~axes =
-    check_axes ~rank:(Shape.rank (shape op)) axes;
-    Raw.reduce_sum op axes
+  let reduce_sum ?(keep_dims = false) op ~axes =
+    let input = shape op in
+    if Shape.element_type input = Pred then
+      invalid_arg "Openxla.Op.reduce_sum: convert predicate input to a numeric type";
+    let rank = Shape.rank input in
+    let axes = Array.map (fun axis -> if axis < 0 then rank + axis else axis) axes in
+    check_axes ~rank axes;
+    let result = Raw.reduce_sum op axes in
+    if not keep_dims then result else
+      let dims = Shape.dims input in
+      Array.iter (fun axis -> dims.(axis) <- 1) axes;
+      reshape result dims
   let convert op dtype = Raw.convert op (Element_type.to_int dtype)
 end
 
 module Computation = struct
   type t = Raw.computation
+  let to_hlo_text = Raw.hlo_text
   let build root = Raw.computation [|root|] false
   let tuple roots =
     if Array.length roots = 0 then invalid_arg "Openxla: empty output tuple";
@@ -171,5 +203,7 @@ end
 module Executable = struct
   type t = Raw.executable
   let compile = Raw.compile
-  let run = Raw.execute
+  (* Keep each handle rooted even if the caller mutates its argument array
+     while execution releases the runtime lock. *)
+  let run executable arguments = Raw.execute executable (Array.copy arguments)
 end
