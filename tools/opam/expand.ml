@@ -1,2 +1,3 @@
-(* Use the same rewriter as the library, with textual output for other compilers. *)
+open! Base
+
 let () = Ppxlib.Driver.standalone ()

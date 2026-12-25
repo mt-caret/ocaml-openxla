@@ -1,37 +1,90 @@
+open! Base
 open Bigarray
 
 exception Error of string
-let () = Callback.Safe.register_exception "ocaml_openxla.error" (Error "")
 
-module Backend = struct let load = Raw.load end
+let () = Stdlib.Callback.Safe.register_exception "ocaml_openxla.error" (Error "")
+
+module Backend = struct
+  let load = Raw.load
+end
 
 module Element_type = struct
-  type t = F32 | F64 | S32 | S64 | Pred | S8 | U8 | S16 | U16 | F16 | BF16
+  type t =
+    | F32
+    | F64
+    | S32
+    | S64
+    | Pred
+    | S8
+    | U8
+    | S16
+    | U16
+    | F16
+    | BF16
+  [@@deriving equal]
+
   let to_string = function
-    | F32 -> "f32" | F64 -> "f64" | S32 -> "s32" | S64 -> "s64"
-    | Pred -> "pred" | S8 -> "s8" | U8 -> "u8" | S16 -> "s16" | U16 -> "u16"
-    | F16 -> "f16" | BF16 -> "bf16"
+    | F32 -> "f32"
+    | F64 -> "f64"
+    | S32 -> "s32"
+    | S64 -> "s64"
+    | Pred -> "pred"
+    | S8 -> "s8"
+    | U8 -> "u8"
+    | S16 -> "s16"
+    | U16 -> "u16"
+    | F16 -> "f16"
+    | BF16 -> "bf16"
+  ;;
+
   let width = function
     | Pred | S8 | U8 -> 1
     | S16 | U16 | F16 | BF16 -> 2
     | F32 | S32 -> 4
     | F64 | S64 -> 8
+  ;;
+
   let to_int = function
-    | F32 -> 0 | F64 -> 1 | S32 -> 2 | S64 -> 3 | Pred -> 4
-    | S8 -> 5 | U8 -> 6 | S16 -> 7 | U16 -> 8 | F16 -> 9 | BF16 -> 10
+    | F32 -> 0
+    | F64 -> 1
+    | S32 -> 2
+    | S64 -> 3
+    | Pred -> 4
+    | S8 -> 5
+    | U8 -> 6
+    | S16 -> 7
+    | U16 -> 8
+    | F16 -> 9
+    | BF16 -> 10
+  ;;
+
   let of_int = function
-    | 0 -> F32 | 1 -> F64 | 2 -> S32 | 3 -> S64 | 4 -> Pred
-    | 5 -> S8 | 6 -> U8 | 7 -> S16 | 8 -> U16 | 9 -> F16 | 10 -> BF16
+    | 0 -> F32
+    | 1 -> F64
+    | 2 -> S32
+    | 3 -> S64
+    | 4 -> Pred
+    | 5 -> S8
+    | 6 -> U8
+    | 7 -> S16
+    | 8 -> U16
+    | 9 -> F16
+    | 10 -> BF16
     | _ -> raise (Error "Unsupported element type returned by backend")
+  ;;
+
   let of_kind kind = of_int (Raw.element_type kind)
 end
 
 let[@zero_alloc] check_rank rank =
   if rank > 16 then invalid_arg "Openxla: maximum rank is 16"
+;;
 
 let snapshot dims =
   check_rank (Array.length dims);
   Iarray.of_array dims
+;;
 
 let[@zero_alloc] check_dims element_type (dims @ local) =
   let rank = Iarray.length dims in
@@ -43,21 +96,33 @@ let[@zero_alloc] check_dims element_type (dims @ local) =
     if n < 0 then invalid_arg "Openxla: negative dimension";
     if n = 0 then empty := true
   done;
-  if !empty then 0 else (
+  if !empty
+  then 0
+  else (
     let elements = ref 1 in
     for i = 0 to rank - 1 do
       let n = Iarray.get dims i in
-      if !elements > max_int / n then invalid_arg "Openxla: tensor dimensions overflow";
+      if !elements > Int.max_value / n
+      then invalid_arg "Openxla: tensor dimensions overflow";
       elements := !elements * n
     done;
-    if !elements > max_int / Element_type.width element_type then
-      invalid_arg "Openxla: tensor byte size overflows";
+    if !elements > Int.max_value / Element_type.width element_type
+    then invalid_arg "Openxla: tensor byte size overflows";
     !elements)
+;;
 
 module Shape = struct
-  type t = { element_type : Element_type.t; dims : int iarray; elements : int }
+  type t =
+    { element_type : Element_type.t
+    ; dims : int iarray
+    ; elements : int
+    }
+  [@@deriving equal]
+
   let create_iarray element_type dims =
     { element_type; dims; elements = check_dims element_type dims }
+  ;;
+
   let create element_type dims = create_iarray element_type (snapshot dims)
   let element_type t = t.element_type
   let dims t = Iarray.to_array t.dims
@@ -65,103 +130,155 @@ module Shape = struct
   let dim t axis = Iarray.get t.dims axis
   let rank t = Iarray.length t.dims
   let num_elements t = t.elements
+
   let to_string t =
-    Printf.sprintf "%s[%s]" (Element_type.to_string t.element_type)
-      (String.concat "," (Iarray.to_list (Iarray.map string_of_int t.dims)))
+    let dims =
+      Iarray.to_list t.dims |> List.map ~f:Int.to_string |> String.concat ~sep:","
+    in
+    String.concat [ Element_type.to_string t.element_type; "["; dims; "]" ]
+  ;;
+
   let of_raw (dtype, dims) = create_iarray (Element_type.of_int dtype) dims
 end
 
 module Client = struct
   type t = Raw.client
+
   let cpu = Raw.client
+
   let gpu ?plugin ?(device = 0) ?(memory_fraction = 0.75) ?(preallocate = false) () =
-    let path = match plugin with
+    let path =
+      match plugin with
       | Some "" -> invalid_arg "Openxla: empty GPU plugin path"
       | Some path -> path
-      | None -> Option.value (Sys.getenv_opt "OPENXLA_GPU_PLUGIN") ~default:""
+      | None -> Option.value (Sys.getenv "OPENXLA_GPU_PLUGIN") ~default:""
     in
-    if not (memory_fraction > 0. && memory_fraction <= 1.) then
-      invalid_arg "Openxla: GPU memory fraction must be in (0, 1]";
+    if not Float.(memory_fraction > 0. && memory_fraction <= 1.)
+    then invalid_arg "Openxla: GPU memory fraction must be in (0, 1]";
     Raw.gpu path device memory_fraction preallocate
+  ;;
+
   let platform_name client = fst (Raw.client_info client)
   let device_kind client = snd (Raw.client_info client)
   let device_count = Raw.device_count
+
   let bytes_in_use client =
     let bytes = Raw.bytes_in_use client in
-    if bytes < 0L then None else Some bytes
+    if Int64.(bytes < 0L) then None else Some bytes
+  ;;
 end
 
 module Buffer = struct
   type t = Raw.buffer
+
   let of_bigarray client (array @ local) : t @ unique =
     { Raw.handle = Raw.buffer client array false }
+  ;;
+
   let of_bf16_bits client (array @ local) : t @ unique =
     { Raw.handle = Raw.buffer client array true }
+  ;;
+
   let shape (t @ local) = Shape.of_raw (Raw.buffer_shape t)
+
   let copy (t @ local) kind ~bf16_bits =
     let s = shape t in
-    let expected = if bf16_bits then Element_type.BF16 else Element_type.of_kind kind in
-    if expected <> Shape.element_type s then
-      invalid_arg "Openxla.Buffer.to_bigarray: kind does not match buffer element type";
+    let expected =
+      match bf16_bits with
+      | true -> Element_type.BF16
+      | false -> Element_type.of_kind kind
+    in
+    if not (Element_type.equal expected (Shape.element_type s))
+    then invalid_arg "Openxla.Buffer.to_bigarray: kind does not match buffer element type";
     let array = Genarray.create kind c_layout (Shape.dims s) in
     Raw.buffer_copy t array bf16_bits;
     array
+  ;;
+
   let to_bigarray (t @ local) ~kind = copy t kind ~bf16_bits:false
   let to_bf16_bits (t @ local) = copy t int16_unsigned ~bf16_bits:true
   let retain (t @ local) : t @ unique = { Raw.handle = Raw.buffer_retain t }
   let release (t @ local unique) = Raw.buffer_release t
   let reference_count = Raw.buffer_reference_count
+
   let donated_parameter (t @ local) =
     let index = Raw.buffer_donated_parameter t in
     if index < 0 then None else Some index
+  ;;
 
   let with_release (t @ local unique) (f : (t @ local -> 'a) @ local once) =
     match f (borrow_ t) with
-    | result -> release t; result
-    | exception exn ->
-      let bt = Printexc.get_raw_backtrace () in
+    | result ->
       release t;
-      Printexc.raise_with_backtrace exn bt
+      result
+    | exception exn ->
+      let bt = Backtrace.Exn.most_recent () in
+      release t;
+      Exn.raise_with_original_backtrace exn bt
+  ;;
 
-  (* The native slots are heap objects. Give the caller only local borrows
-     of them, and hold the roots until cleanup on either return path. *)
+  (* The native slots are heap objects. Give the caller only local borrows of them, and
+     hold the roots until cleanup on either return path. *)
   type scope = { mutable owned : t list }
+
   let with_scope_unique (f : (scope @ local -> 'a @ unique) @ local once) : 'a @ unique =
     let scope = stack_ { owned = [] } in
     match f scope with
-    | result -> List.iter Raw.buffer_release scope.owned; result
+    | result ->
+      List.iter scope.owned ~f:Raw.buffer_release;
+      result
     | exception exn ->
-      let bt = Printexc.get_raw_backtrace () in
-      List.iter Raw.buffer_release scope.owned;
-      Printexc.raise_with_backtrace exn bt
+      let bt = Backtrace.Exn.most_recent () in
+      List.iter scope.owned ~f:Raw.buffer_release;
+      Exn.raise_with_original_backtrace exn bt
+  ;;
+
   let with_scope (f : (scope @ local -> 'a) @ local once) =
     let { Modes.Aliased.aliased } =
       with_scope_unique (fun scope -> { Modes.Aliased.aliased = f scope })
     in
     aliased
+  ;;
+
   let register (scope @ local) t =
     scope.owned <- t :: scope.owned;
     t
+  ;;
+
   let of_bigarray_in (scope @ local) client (array @ local) =
     register scope (of_bigarray client array)
+  ;;
+
   let of_bf16_bits_in (scope @ local) client (array @ local) =
     register scope (of_bf16_bits client array)
+  ;;
+
   let retain_in (scope @ local) (t @ local) = register scope (retain t)
 end
 
 module Builder = struct
   type t = Raw.builder
+
   let create name =
     if String.contains name '\000' then invalid_arg "Openxla: builder name contains NUL";
     Raw.builder name
+  ;;
 end
 
 module Op = struct
   type t = Raw.op
+
   let parameter builder ~index ?(name = "") shape =
     if index < 0 then invalid_arg "Openxla: negative parameter index";
     if String.contains name '\000' then invalid_arg "Openxla: parameter name contains NUL";
-    Raw.parameter builder (Element_type.to_int (Shape.element_type shape)) (Shape.dims_iarray shape) index name
+    Raw.parameter
+      builder
+      (Element_type.to_int (Shape.element_type shape))
+      (Shape.dims_iarray shape)
+      index
+      name
+  ;;
+
   let constant builder (array @ local) = Raw.constant builder array false
   let constant_bf16_bits builder (array @ local) = Raw.constant builder array true
   let scalar_f32 = Raw.scalar_f32
@@ -203,6 +320,7 @@ module Op = struct
   let erf = Raw.unary 12
   let zeros_like = Raw.unary 13
   let ones_like = Raw.unary 14
+
   let sigmoid x =
     (match Shape.element_type (shape x) with
      | F16 | BF16 | F32 | F64 -> ()
@@ -211,74 +329,115 @@ module Op = struct
     let z = exp (neg (abs x)) in
     select ~mask:(ge x (zeros_like x)) ~on_true:one ~on_false:z
     |> fun numerator -> div numerator (add one z)
-  let slice_iarray ?(strides @ local) op ~starts:(starts @ local) ~limits:(limits @ local) =
+  ;;
+
+  let slice_iarray ?(strides @ local) op ~(starts @ local) ~(limits @ local) =
     let input = shape op in
     let rank = Shape.rank input in
-    let strides = match strides with Some s -> s | None -> Iarray.init rank (fun _ -> 1) in
-    if Iarray.length starts <> rank || Iarray.length limits <> rank || Iarray.length strides <> rank then
-      invalid_arg "Openxla.Op.slice: expected one start, limit and stride per axis";
+    let strides =
+      match strides with
+      | Some s -> s
+      | None -> Iarray.init rank ~f:(fun _ -> 1)
+    in
+    if Iarray.length starts <> rank
+       || Iarray.length limits <> rank
+       || Iarray.length strides <> rank
+    then invalid_arg "Openxla.Op.slice: expected one start, limit and stride per axis";
     for i = 0 to rank - 1 do
-      let start = Iarray.get starts i and limit = Iarray.get limits i in
-      if start < 0 || start > limit || limit > Shape.dim input i then
-        invalid_arg "Openxla.Op.slice: expected 0 <= start <= limit <= dimension size";
-      if Iarray.get strides i <= 0 then invalid_arg "Openxla.Op.slice: strides must be positive"
+      let start = Iarray.get starts i
+      and limit = Iarray.get limits i in
+      if start < 0 || start > limit || limit > Shape.dim input i
+      then invalid_arg "Openxla.Op.slice: expected 0 <= start <= limit <= dimension size";
+      if Iarray.get strides i <= 0
+      then invalid_arg "Openxla.Op.slice: strides must be positive"
     done;
     Raw.slice op starts limits strides
+  ;;
+
   let slice ?strides op ~starts ~limits =
-    slice_iarray ?strides:(Option.map snapshot strides) op ~starts:(snapshot starts) ~limits:(snapshot limits)
+    slice_iarray
+      ?strides:(Option.map strides ~f:snapshot)
+      op
+      ~starts:(snapshot starts)
+      ~limits:(snapshot limits)
+  ;;
+
   let normalize_axis input axis =
     let rank = Shape.rank input in
     let axis = if axis < 0 then axis + rank else axis in
     if axis < 0 || axis >= rank then invalid_arg "Openxla.Op: axis out of range";
     axis
+  ;;
+
   let indexed_shape input ~axis ~indices =
     let index_shape = shape indices in
     (match Shape.rank index_shape, Shape.element_type index_shape with
      | 1, (S32 | S64) -> ()
      | _ -> invalid_arg "Openxla.Op: expected a vector of S32 or S64 indices");
-    let size = Shape.dim input axis and count = Shape.num_elements index_shape in
-    if size = 0 && count > 0 then
-      invalid_arg "Openxla.Op: cannot index an empty axis";
-    Shape.create_iarray (Shape.element_type input)
-      (Iarray.init (Shape.rank input) (fun i -> if i = axis then count else Shape.dim input i))
+    let size = Shape.dim input axis
+    and count = Shape.num_elements index_shape in
+    if size = 0 && count > 0 then invalid_arg "Openxla.Op: cannot index an empty axis";
+    Shape.create_iarray
+      (Shape.element_type input)
+      (Iarray.init (Shape.rank input) ~f:(fun i ->
+         if i = axis then count else Shape.dim input i))
+  ;;
+
   let index_select op ~axis ~indices =
     let input = shape op in
     let axis = normalize_axis input axis in
     ignore (indexed_shape input ~axis ~indices);
     Raw.gather op axis indices
+  ;;
+
   let index_add op ~axis ~indices ~updates =
     let input = shape op in
     let axis = normalize_axis input axis in
-    if Shape.element_type input = Pred then
-      invalid_arg "Openxla.Op.index_add: expected a numeric input";
-    if shape updates <> indexed_shape input ~axis ~indices then
-      invalid_arg "Openxla.Op.index_add: updates must match the indexed shape and element type";
+    if Element_type.equal (Shape.element_type input) Pred
+    then invalid_arg "Openxla.Op.index_add: expected a numeric input";
+    if not (Shape.equal (shape updates) (indexed_shape input ~axis ~indices))
+    then
+      invalid_arg
+        "Openxla.Op.index_add: updates must match the indexed shape and element type";
     Raw.index_add op axis indices updates
+  ;;
+
   let concatenate operands ~axis =
     let operands = Iarray.of_array operands in
-    if Iarray.length operands = 0 then
-      invalid_arg "Openxla.Op.concatenate: expected at least one operand";
+    if Iarray.length operands = 0
+    then invalid_arg "Openxla.Op.concatenate: expected at least one operand";
     let first = shape (Iarray.get operands 0) in
-    let rank = Shape.rank first and axis = normalize_axis first axis in
+    let rank = Shape.rank first
+    and axis = normalize_axis first axis in
     let size = ref (Shape.dim first axis) in
     for i = 1 to Iarray.length operands - 1 do
       let next = shape (Iarray.get operands i) in
-      if Shape.rank next <> rank || Shape.element_type next <> Shape.element_type first then
-        invalid_arg "Openxla.Op.concatenate: operands must have the same rank and element type";
+      if Shape.rank next <> rank
+         || not (Element_type.equal (Shape.element_type next) (Shape.element_type first))
+      then
+        invalid_arg
+          "Openxla.Op.concatenate: operands must have the same rank and element type";
       for d = 0 to rank - 1 do
-        if d <> axis && Shape.dim first d <> Shape.dim next d then
-          invalid_arg "Openxla.Op.concatenate: non-concatenated dimensions must match"
+        if d <> axis && Shape.dim first d <> Shape.dim next d
+        then invalid_arg "Openxla.Op.concatenate: non-concatenated dimensions must match"
       done;
       let length = Shape.dim next axis in
-      if length > max_int - !size then invalid_arg "Openxla.Op.concatenate: dimension overflow";
+      if length > Int.max_value - !size
+      then invalid_arg "Openxla.Op.concatenate: dimension overflow";
       size := !size + length
     done;
-    let dims = Iarray.init rank (fun i -> if i = axis then !size else Shape.dim first i) in
+    let dims =
+      Iarray.init rank ~f:(fun i -> if i = axis then !size else Shape.dim first i)
+    in
     ignore (check_dims (Shape.element_type first) dims);
     Raw.concatenate operands axis
+  ;;
+
   let reshape_iarray op (dims @ local) =
     ignore (check_dims (Shape.element_type (shape op)) dims);
     Raw.reshape op dims
+  ;;
+
   let reshape op dims = reshape_iarray op (snapshot dims)
 
   (* Ranks are at most 16, so one immediate integer can track every axis. *)
@@ -293,25 +452,35 @@ module Op = struct
       mask := !mask lor bit
     done;
     !mask
+  ;;
+
   let transpose_iarray op (axes @ local) =
     let rank = Shape.rank (shape op) in
-    if Iarray.length axes <> rank then invalid_arg "Openxla: transpose needs one entry per axis";
+    if Iarray.length axes <> rank
+    then invalid_arg "Openxla: transpose needs one entry per axis";
     ignore (axes_mask ~rank axes);
     Raw.transpose op axes
+  ;;
+
   let transpose op axes = transpose_iarray op (snapshot axes)
-  let broadcast_in_dim_iarray op ~dims:(dims @ local) ~axes:(axes @ local) =
+
+  let broadcast_in_dim_iarray op ~(dims @ local) ~(axes @ local) =
     let input_shape = shape op in
     ignore (check_dims (Shape.element_type input_shape) dims);
-    if Iarray.length axes <> Shape.rank input_shape then
-      invalid_arg "Openxla: broadcast needs one output axis per input axis";
+    if Iarray.length axes <> Shape.rank input_shape
+    then invalid_arg "Openxla: broadcast needs one output axis per input axis";
     ignore (axes_mask ~rank:(Iarray.length dims) axes);
     for i = 1 to Iarray.length axes - 1 do
-      if Iarray.get axes (i - 1) >= Iarray.get axes i then
-        invalid_arg "Openxla: broadcast axes must be increasing"
+      if Iarray.get axes (i - 1) >= Iarray.get axes i
+      then invalid_arg "Openxla: broadcast axes must be increasing"
     done;
     Raw.broadcast op dims axes
+  ;;
+
   let broadcast_in_dim op ~dims ~axes =
     broadcast_in_dim_iarray op ~dims:(snapshot dims) ~axes:(snapshot axes)
+  ;;
+
   let convert op dtype = Raw.convert op (Element_type.to_int dtype)
 
   let with_float_accumulator dtype op (f @ local) =
@@ -319,9 +488,18 @@ module Op = struct
     | F16 | BF16 -> convert (f (convert op F32)) dtype
     | F32 | F64 -> f op
     | _ -> invalid_arg "Openxla: expected floating-point input"
+  ;;
 
-  type reduction = Sum | Prod | Min | Max | All | Any | Mean
-  let reduce_iarray operation ?(keep_dims = false) op ~axes:(axes @ local) =
+  type reduction =
+    | Sum
+    | Prod
+    | Min
+    | Max
+    | All
+    | Any
+    | Mean
+
+  let reduce_iarray operation ?(keep_dims = false) op ~(axes @ local) =
     let input = shape op in
     let dtype = Shape.element_type input in
     let rank = Shape.rank input in
@@ -331,16 +509,21 @@ module Op = struct
     for i = 0 to count - 1 do
       if Iarray.get axes i < 0 then negative := true
     done;
-    let axes = if not !negative then axes else Iarray.init count (fun i ->
-      let axis = Iarray.get axes i in
-      if axis < 0 then rank + axis else axis)
+    let axes =
+      if not !negative
+      then axes
+      else
+        Iarray.init count ~f:(fun i ->
+          let axis = Iarray.get axes i in
+          if axis < 0 then rank + axis else axis)
     in
     let mask = axes_mask ~rank axes in
     let apply code x = if mask = 0 then x else Raw.reduce code x axes in
-    let result = match operation with
-      | (All | Any) when dtype <> Pred ->
+    let result =
+      match operation with
+      | (All | Any) when not (Element_type.equal dtype Pred) ->
         invalid_arg "Openxla: logical reduction requires predicate input"
-      | (Sum | Prod | Min | Max) when dtype = Pred ->
+      | (Sum | Prod | Min | Max) when Element_type.equal dtype Pred ->
         invalid_arg "Openxla: convert predicate input to a numeric type"
       | Sum -> apply 0 op
       | Prod -> apply 1 op
@@ -350,13 +533,21 @@ module Op = struct
       | Any -> apply 5 op
       | Mean -> with_float_accumulator dtype op (apply 6)
     in
-    if not keep_dims || mask = 0 then result else
-      let dims = Iarray.init rank (fun i ->
-        if mask land (1 lsl i) <> 0 then 1 else Shape.dim input i) in
+    if (not keep_dims) || mask = 0
+    then result
+    else (
+      let dims =
+        Iarray.init rank ~f:(fun i ->
+          if mask land (1 lsl i) <> 0 then 1 else Shape.dim input i)
+      in
       ignore (check_dims dtype dims);
-      Raw.reshape result dims
+      Raw.reshape result dims)
+  ;;
+
   let reduce operation ?keep_dims op ~axes =
     reduce_iarray operation ?keep_dims op ~axes:(snapshot axes)
+  ;;
+
   let reduce_sum_iarray = reduce_iarray Sum
   let reduce_prod_iarray = reduce_iarray Prod
   let reduce_min_iarray = reduce_iarray Min
@@ -374,103 +565,142 @@ module Op = struct
 
   let normalize ~logarithmic ?(axis = -1) op =
     let input = shape op in
-    let dims = Shape.dims_iarray input and axes = Iarray.init (Shape.rank input) Fun.id in
+    let dims = Shape.dims_iarray input
+    and axes = Iarray.init (Shape.rank input) ~f:Fn.id in
     let expand x = broadcast_in_dim_iarray x ~dims ~axes in
     with_float_accumulator (Shape.element_type input) op (fun x ->
-      let shifted = sub x (expand (reduce_max_iarray ~keep_dims:true x ~axes:[:axis:])) in
+      let shifted =
+        sub x (expand (reduce_max_iarray ~keep_dims:true x ~axes:[: axis :]))
+      in
       let weights = exp shifted in
-      let total = reduce_sum_iarray ~keep_dims:true weights ~axes:[:axis:] in
-      if logarithmic then sub shifted (expand (log total))
-      else div weights (expand total))
+      let total = reduce_sum_iarray ~keep_dims:true weights ~axes:[: axis :] in
+      match logarithmic with
+      | true -> sub shifted (expand (log total))
+      | false -> div weights (expand total))
+  ;;
+
   let softmax = normalize ~logarithmic:false
   let log_softmax = normalize ~logarithmic:true
 
   let matmul lhs rhs =
-    let left = Shape.dims_iarray (shape lhs) and right = Shape.dims_iarray (shape rhs) in
-    let l = Iarray.length left and r = Iarray.length right in
+    let left = Shape.dims_iarray (shape lhs)
+    and right = Shape.dims_iarray (shape rhs) in
+    let l = Iarray.length left
+    and r = Iarray.length right in
     if l = 0 || r = 0 then invalid_arg "Openxla.Op.matmul: scalar operand";
-    let rank = Stdlib.max l r in
-    if rank <= 2 then dot lhs rhs else (
+    let rank = Int.max l r in
+    if rank <= 2
+    then dot lhs rhs
+    else (
       let m = if l = 1 then 1 else Iarray.get left (l - 2) in
       let k = Iarray.get left (l - 1) in
       let n = if r = 1 then 1 else Iarray.get right (r - 1) in
-      if k <> Iarray.get right (if r = 1 then 0 else r - 2) then
-        invalid_arg "Openxla.Op.matmul: contracting dimensions differ";
+      if k <> Iarray.get right (if r = 1 then 0 else r - 2)
+      then invalid_arg "Openxla.Op.matmul: contracting dimensions differ";
       (* Align batch axes from the right. A missing axis behaves like size 1. *)
       let batch_dim dims i =
         let j = i + Iarray.length dims - rank in
         if j < 0 then 1 else Iarray.get dims j
       in
-      let batch = Iarray.init (rank - 2) (fun i ->
-        match batch_dim left i, batch_dim right i with
-        | 1, d | d, 1 -> d
-        | a, b when a = b -> a
-        | _ -> invalid_arg "Openxla.Op.matmul: incompatible batch dimensions") in
-      let expand op input rows cols ~vector_axis =
-        let dims = Iarray.append batch [:rows; cols:] in
-        if dims = input then op else
-          let len = Iarray.length input in
-          let axes = if len = 1 then [:vector_axis:]
-            else Iarray.init len (fun i -> rank - len + i) in
-          broadcast_in_dim_iarray op ~dims ~axes
+      let batch =
+        Iarray.init (rank - 2) ~f:(fun i ->
+          match batch_dim left i, batch_dim right i with
+          | 1, d | d, 1 -> d
+          | a, b when a = b -> a
+          | _ -> invalid_arg "Openxla.Op.matmul: incompatible batch dimensions")
       in
-      (* Broadcast vectors directly as a row on the left or a column on the
-         right. Only the synthetic matrix dimension is removed afterwards. *)
+      let expand op input rows cols ~vector_axis =
+        let dims = Iarray.append batch [: rows; cols :] in
+        if Iarray.equal Int.equal dims input
+        then op
+        else (
+          let len = Iarray.length input in
+          let axes =
+            if len = 1
+            then [: vector_axis :]
+            else Iarray.init len ~f:(fun i -> rank - len + i)
+          in
+          broadcast_in_dim_iarray op ~dims ~axes)
+      in
+      (* Broadcast vectors directly as a row on the left or a column on the right. Only
+         the synthetic matrix dimension is removed afterwards. *)
       let a = expand lhs left m k ~vector_axis:(rank - 1) in
       let b = expand rhs right k n ~vector_axis:(rank - 2) in
       let result = Raw.binary 17 a b in
-      if l = 1 then reshape_iarray result (Iarray.append batch [:n:])
-      else if r = 1 then reshape_iarray result (Iarray.append batch [:m:])
+      if l = 1
+      then reshape_iarray result (Iarray.append batch [: n :])
+      else if r = 1
+      then reshape_iarray result (Iarray.append batch [: m :])
       else result)
+  ;;
 end
 
 module Computation = struct
   type t = Raw.computation
-  type alias = Raw.alias = { parameter : int; output : int }
+
+  type alias = Raw.alias =
+    { parameter : int
+    ; output : int
+    }
+
   let to_hlo_text = Raw.hlo_text
+
   let build ?(aliases = []) root =
-    Raw.computation (stack_ [|root|]) false (Array.of_list aliases) [@nontail]
+    Raw.computation (stack_ [| root |]) false (Array.of_list aliases) [@nontail]
+  ;;
+
   let tuple ?(aliases = []) roots =
     if Array.length roots = 0 then invalid_arg "Openxla: empty output tuple";
     Raw.computation roots true (Array.of_list aliases)
+  ;;
 end
 
 module Executable = struct
   type t = Raw.executable
+
   let compile = Raw.compile
-  (* Keep each handle rooted even if the caller mutates its argument array
-     while execution releases the runtime lock. *)
-  let run_iarray executable (arguments @ local) =
-    Raw.execute executable arguments []
+
+  (* Keep each handle rooted even if the caller mutates its argument array while execution
+     releases the runtime lock. *)
+  let run_iarray executable (arguments @ local) = Raw.execute executable arguments []
   let run executable arguments = run_iarray executable (Iarray.of_array arguments)
+
   let owned_results (outputs : Buffer.t array) : Buffer.t list @ unique =
-    (* A fresh private result array owns each slot exactly once. Transfer
-       those slots into a list that can be consumed by pattern matching. *)
+    (* A fresh private result array owns each slot exactly once. Transfer those slots into
+       a list that can be consumed by pattern matching. *)
     let rec collect i (acc @ unique) : Buffer.t list @ unique =
-      if i < 0 then acc
-      else collect (i - 1) ({ Raw.handle = outputs.(i).handle } :: acc)
+      if i < 0 then acc else collect (i - 1) ({ Raw.handle = outputs.(i).handle } :: acc)
     in
     collect (Array.length outputs - 1) []
+  ;;
 
   let run_owned executable (arguments @ local) : Buffer.t list @ unique =
     owned_results (run_iarray executable arguments)
+  ;;
 
-  type argument = Raw.argument = Borrow of Buffer.t @@ aliased | Donate of Buffer.t
+  type argument = Raw.argument =
+    | Borrow of Buffer.t @@ aliased
+    | Donate of Buffer.t
 
   let rec release_donors (arguments @ local) =
     match arguments with
     | [] -> ()
     | Borrow _ :: rest -> release_donors rest
-    | Donate b :: rest -> Raw.buffer_release b; release_donors rest
+    | Donate b :: rest ->
+      Raw.buffer_release b;
+      release_donors rest
+  ;;
 
   let run_donating executable (arguments @ local unique) : Buffer.t list @ unique =
-    (* Validation can raise before the adapter retires the donor slots.
-       The private release is idempotent and never touches a borrowed slot. *)
-    let outputs = Fun.protect
-      ~finally:(fun () -> release_donors arguments [@nontail])
-      (fun () -> Raw.execute executable [::] arguments [@nontail])
+    (* Validation can raise before the adapter retires the donor slots. The private
+       release is idempotent and never touches a borrowed slot. *)
+    let outputs =
+      Stdlib.Fun.protect
+        ~finally:(fun () -> release_donors arguments [@nontail])
+        (fun () -> Raw.execute executable [::] arguments [@nontail])
     in
     owned_results outputs
+  ;;
 
   let run_in (scope @ local) executable (arguments @ local) =
     let outputs = run_iarray executable arguments in
@@ -478,40 +708,55 @@ module Executable = struct
       ignore (Buffer.register scope outputs.(i))
     done;
     Iarray.of_array outputs
+  ;;
 
-  let run_map ?(donate_inputs = false) executable ~inputs:(inputs @ local once) ~f:(f @ local) =
-    let outputs = Buffer.with_scope (fun scope ->
-      let arguments = inputs scope in
-      if not donate_inputs then run_iarray executable arguments [@nontail]
-      else (
-        (* The callback has finished. Only handles registered with this
-           specific scope are ours to give away, even for nested scopes. *)
-        let rec collect i owned (acc @ local) = exclave_
-          if i < 0 then acc
-          else
-            let b = Iarray.get arguments i in
-            (* Uploads in argument order are registered in reverse order. *)
-            match owned with
-            | x :: xs when x == b -> collect (i - 1) xs (Donate b :: acc)
-            | _ ->
-              let arg = if List.memq b scope.owned then Donate b else Borrow b in
-              collect (i - 1) owned (arg :: acc)
-        in
-        let mixed = collect (Iarray.length arguments - 1) scope.owned [] in
-        Raw.execute executable [::] mixed [@nontail]))
+  let run_map
+    ?(donate_inputs = false)
+    executable
+    ~(inputs @ local once)
+    ~(f : (int -> Buffer.t @ local -> 'a) @ local)
+    =
+    let outputs =
+      Buffer.with_scope (fun scope ->
+        let arguments = inputs scope in
+        match donate_inputs with
+        | false -> run_iarray executable arguments [@nontail]
+        | true ->
+          (* The callback has finished. Only handles registered with this specific scope
+             are ours to give away, even for nested scopes. *)
+          let rec collect i owned (acc @ local) = exclave_
+            if i < 0
+            then acc
+            else (
+              let b = Iarray.get arguments i in
+              (* Uploads in argument order are registered in reverse order. *)
+              match owned with
+              | x :: xs when phys_equal x b -> collect (i - 1) xs (Donate b :: acc)
+              | _ ->
+                let arg =
+                  if List.exists scope.owned ~f:(fun x -> phys_equal x b)
+                  then Donate b
+                  else Borrow b
+                in
+                collect (i - 1) owned (arg :: acc))
+          in
+          let mixed = collect (Iarray.length arguments - 1) scope.owned [] in
+          Raw.execute executable [::] mixed [@nontail])
     in
-    (* Only the callback borrows these fresh handles. On failure release the
-       current output and all outputs that have not yet been visited. *)
+    (* Only the callback borrows these fresh handles. On failure release the current
+       output and all outputs that have not yet been visited. *)
     let next = ref 0 in
-    Fun.protect
+    Stdlib.Fun.protect
       ~finally:(fun () ->
         for i = !next to Array.length outputs - 1 do
           Raw.buffer_release outputs.(i)
         done)
       (fun () ->
-        Iarray.init (Array.length outputs) (fun i ->
+        Iarray.init (Array.length outputs) ~f:(fun i ->
           let result = f i outputs.(i) in
           Raw.buffer_release outputs.(i);
           next := i + 1;
-          result) [@nontail]) [@nontail]
+          result)
+        [@nontail]) [@nontail]
+  ;;
 end

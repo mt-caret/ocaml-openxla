@@ -1,6 +1,8 @@
+#require "base";;
 #directory "../lib";;
 #load "../lib/openxla.cma";;
 #reset_line_numbers_after_expect true;;
+open! Base
 open Openxla
 
 (* Borrowing preserves ownership. Retaining creates another owner. *)
