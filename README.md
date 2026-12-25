@@ -26,7 +26,8 @@ dune exec examples/vector_add.exe
 ```
 
 See the [build guide](docs/building.md) for installation, caching, and
-[optional CUDA support](docs/building.md#cuda).
+[optional CUDA support](docs/building.md#cuda). If you already have the
+matching native runtime, [install just the bindings with opam](docs/opam-release.md#try-an-installation).
 
 ## Use
 

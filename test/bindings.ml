@@ -343,6 +343,8 @@ let cross_backend gpu =
 
 let () =
   if Array.length Sys.argv > 1 && Sys.argv.(1) = "--missing-backend" then (
+    let shape = Shape.create F32 [|2; 3|] in
+    assert (Shape.num_elements shape = 6);
     expect_error (fun () -> ignore (Client.cpu ()));
     print_endline "Missing backend: passed")
   else if Array.length Sys.argv > 1 && Sys.argv.(1) = "--loader-errors" then (

@@ -8,14 +8,21 @@
  (alias runtest)
  (deps ../lib/dllopenxla_stubs.so)
  (action
-  (progn
-   (setenv OPENXLA_LIBRARY /does/not/exist/libopenxla.so
-    (run %{exe:bindings.exe} --missing-backend))
-   (setenv OPENXLA_LIBRARY %{dep:../native/libopenxla.so}
-    (progn
-     (run %{exe:bindings.exe})
-     (run %{bin:ocamlrun} -I ../lib %{exe:bindings.bc} --bytecode-smoke)
-     (run %{exe:bindings.exe} --loader-errors))))))
+  (setenv OPENXLA_LIBRARY /does/not/exist/libopenxla.so
+   (progn
+    (run %{exe:bindings.exe} --missing-backend)
+    (run %{bin:ocamlrun} -I ../lib %{exe:bindings.bc} --missing-backend)))))
+
+(rule
+ (alias runtest)
+ (enabled_if (<> %{env:OPENXLA_BINDINGS_ONLY=0} 1))
+ (deps ../lib/dllopenxla_stubs.so)
+ (action
+  (setenv OPENXLA_LIBRARY %{dep:../native/libopenxla.so}
+   (progn
+    (run %{exe:bindings.exe})
+    (run %{bin:ocamlrun} -I ../lib %{exe:bindings.bc} --bytecode-smoke)
+    (run %{exe:bindings.exe} --loader-errors)))))
 
 (rule
  (alias check-driver)
@@ -24,6 +31,7 @@
 
 (alias
  (name runtest)
+ (enabled_if (<> %{env:OPENXLA_BINDINGS_ONLY=0} 1))
  (deps (alias check-driver)))
 
 (rule

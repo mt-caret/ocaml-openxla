@@ -101,6 +101,10 @@ is needed. Set the plugin path before the first GPU client is created.
 
 ## Installation
 
+To install only the OCaml library and its C stubs in an OxCaml switch,
+follow the [opam instructions](opam-release.md#try-an-installation).
+For a complete installation including the native runtime, use Dune.
+
 ```sh
 dune build @install
 dune install --prefix /path/to/prefix

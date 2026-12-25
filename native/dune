@@ -12,6 +12,7 @@
  (deps libopenxla.so build-report.json))
 
 (install
+ (enabled_if (<> %{env:OPENXLA_BINDINGS_ONLY=0} 1))
  (section stublibs)
  (package openxla)
  (files libopenxla.so))
