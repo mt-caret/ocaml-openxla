@@ -53,8 +53,9 @@ let add a b =
 ```
 
 The returned Bigarray is a host copy. The scope releases all three device
-buffers when the callback returns or raises. Use `Buffer.retain` to keep a
-device result, then `Buffer.release` when done. See the
+buffers when the callback returns or raises. For explicit ownership,
+`Buffer.release` consumes a unique handle. OxCaml checks that you only
+borrow it before release and never use it afterwards. See the
 [complete example](examples/vector_add.ml) and [buffer lifetime guide](docs/building.md#buffer-lifetimes).
 
 ## License

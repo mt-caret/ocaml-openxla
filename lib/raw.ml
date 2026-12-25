@@ -2,7 +2,11 @@
    every primitive boxed so the native and bytecode C entry points agree.
    [%c.alloc] roots the interpolated OCaml arguments until CAMLreturn. *)
 type client : value mod portable contended
-type buffer : value mod portable contended
+type buffer_handle : value mod portable contended
+(* Each successful upload, retain or execution result has its own custom
+   block. Give fresh slots a unique OCaml owner without changing their C
+   representation. The PPX's boxed primitives return ordinary values. *)
+type buffer = { handle : buffer_handle @@ aliased } [@@unboxed]
 type builder
 type op
 type computation : value mod portable contended
@@ -103,7 +107,7 @@ let buffer client (array @ local) bf16_bits =
     struct handle *owner = Handle(result);
     BLOCKING_CALL(api->buffer_create(c, &shape, data, bytes, &owner->pointer));
     CAMLreturn(result);
-  |} : buffer value)]
+  |} : buffer_handle value)]
 
 let buffer_retain (buffer @ local) =
   [%c.alloc ({|
@@ -112,7 +116,7 @@ let buffer_retain (buffer @ local) =
     check(api->buffer_retain(get_handle(%{buffer:buffer local_value}, OX_BUFFER),
                              &Handle(result)->pointer));
     CAMLreturn(result);
-  |} : buffer value)]
+  |} : buffer_handle value)]
 
 let buffer_release (buffer @ local) =
   [%c.alloc {|

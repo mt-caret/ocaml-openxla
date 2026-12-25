@@ -93,8 +93,10 @@ end
 
 module Buffer = struct
   type t = Raw.buffer
-  let of_bigarray client (array @ local) = Raw.buffer client array false
-  let of_bf16_bits client (array @ local) = Raw.buffer client array true
+  let of_bigarray client (array @ local) : t @ unique =
+    { Raw.handle = Raw.buffer client array false }
+  let of_bf16_bits client (array @ local) : t @ unique =
+    { Raw.handle = Raw.buffer client array true }
   let shape (t @ local) = Shape.of_raw (Raw.buffer_shape t)
   let copy (t @ local) kind ~bf16_bits =
     let s = shape t in
@@ -106,17 +108,34 @@ module Buffer = struct
     array
   let to_bigarray (t @ local) ~kind = copy t kind ~bf16_bits:false
   let to_bf16_bits (t @ local) = copy t int16_unsigned ~bf16_bits:true
-  let retain = Raw.buffer_retain
-  let release = Raw.buffer_release
+  let retain (t @ local) : t @ unique = { Raw.handle = Raw.buffer_retain t }
+  let release (t @ local unique) = Raw.buffer_release t
   let reference_count = Raw.buffer_reference_count
+
+  let with_release (t @ local unique) (f : (t @ local -> 'a) @ local once) =
+    match f (borrow_ t) with
+    | result -> release t; result
+    | exception exn ->
+      let bt = Printexc.get_raw_backtrace () in
+      release t;
+      Printexc.raise_with_backtrace exn bt
 
   (* The native slots are heap objects. Give the caller only local borrows
      of them, and hold the roots until cleanup on either return path. *)
   type scope = { mutable owned : t list }
-  let with_scope (f : (scope @ local -> 'a) @ local once) =
+  let with_scope_unique (f : (scope @ local -> 'a @ unique) @ local once) : 'a @ unique =
     let scope = stack_ { owned = [] } in
-    Fun.protect ~finally:(fun () -> List.iter release scope.owned)
-      (fun () -> f scope) [@nontail]
+    match f scope with
+    | result -> List.iter Raw.buffer_release scope.owned; result
+    | exception exn ->
+      let bt = Printexc.get_raw_backtrace () in
+      List.iter Raw.buffer_release scope.owned;
+      Printexc.raise_with_backtrace exn bt
+  let with_scope (f : (scope @ local -> 'a) @ local once) =
+    let { Modes.Aliased.aliased } =
+      with_scope_unique (fun scope -> { Modes.Aliased.aliased = f scope })
+    in
+    aliased
   let register (scope @ local) t =
     scope.owned <- t :: scope.owned;
     t
@@ -383,10 +402,40 @@ module Executable = struct
      while execution releases the runtime lock. *)
   let run_iarray = Raw.execute
   let run executable arguments = run_iarray executable (Iarray.of_array arguments)
+  let run_owned executable (arguments @ local) : Buffer.t list @ unique =
+    (* A fresh private result array owns each slot exactly once. Transfer
+       those slots into a list that can be consumed by pattern matching. *)
+    let outputs = run_iarray executable arguments in
+    let rec collect i (acc @ unique) : Buffer.t list @ unique =
+      if i < 0 then acc
+      else collect (i - 1) ({ Raw.handle = outputs.(i).handle } :: acc)
+    in
+    collect (Array.length outputs - 1) []
+
   let run_in (scope @ local) executable (arguments @ local) =
     let outputs = run_iarray executable arguments in
     for i = 0 to Array.length outputs - 1 do
       ignore (Buffer.register scope outputs.(i))
     done;
     Iarray.of_array outputs
+
+  let run_map executable ~inputs:(inputs @ local once) ~f:(f @ local) =
+    let outputs = Buffer.with_scope (fun scope ->
+      let arguments = inputs scope in
+      run_iarray executable arguments [@nontail])
+    in
+    (* Only the callback borrows these fresh handles. On failure release the
+       current output and all outputs that have not yet been visited. *)
+    let next = ref 0 in
+    Fun.protect
+      ~finally:(fun () ->
+        for i = !next to Array.length outputs - 1 do
+          Raw.buffer_release outputs.(i)
+        done)
+      (fun () ->
+        Iarray.init (Array.length outputs) (fun i ->
+          let result = f i outputs.(i) in
+          Raw.buffer_release outputs.(i);
+          next := i + 1;
+          result) [@nontail]) [@nontail]
 end

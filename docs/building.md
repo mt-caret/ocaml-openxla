@@ -125,22 +125,59 @@ computation. See the [opam release plan](opam-release.md) for packaging.
 
 ## Buffer lifetimes
 
-Use `Buffer.with_scope` inside the loop that processes each batch. Pass its
-scope to `Buffer.of_bigarray_in` and `Executable.run_in` to register inputs
-and all outputs for cleanup. The scope drops its references on normal return
-and exceptions. OxCaml's locality checks prevent borrowed handles, including
-individual elements of the immutable output array, from escaping the callback.
-Scopes are explicit, so independent jobs can nest or overlap.
+Use [`Buffer.with_scope`](../examples/vector_add.ml) for a batch of
+temporary buffers. The scope owns handles created with `of_bigarray_in`,
+`of_bf16_bits_in`, `retain_in` and `Executable.run_in`. It releases them on
+return or exception. The callback borrows those handles. OxCaml prevents
+them from escaping the callback or being released by the borrower.
 
-- Use `Buffer.release b` after the last use to release a large temporary
-  early. A second release is harmless. A plain OCaml alias shares the same
-  handle, so reading through it after release raises `Openxla.Error`.
-- Use `Buffer.retain b` to obtain an independent handle without copying data.
-  You can return it from the callback. Use `Buffer.retain_in scope b` to
-  register another owner in a particular scope.
-- `Buffer.of_bigarray`, `Executable.run` and `Executable.run_iarray` return
-  independently owned handles even inside a scope. Release them explicitly
-  for predictable cleanup. Finalizers cover owners that are left to the GC.
+For a single buffer, `Buffer.with_release` takes ownership and lends the
+handle to its callback. It also releases the handle if the callback raises.
+
+```ocaml
+let inspect client host =
+  Buffer.with_release (Buffer.of_bigarray client host) Buffer.shape
+```
+
+For manual control, uploads and `Buffer.retain` return unique handles.
+Use `borrow_` for temporary access when you plan to release the handle
+later. A plain alias can forfeit uniqueness. Retaining makes another owner
+of the same device storage without copying tensor data.
+
+```ocaml
+let inspect_and_release (b @ unique) =
+  let shape = Buffer.shape (borrow_ b) in
+  Buffer.release b;
+  shape
+```
+
+OxCaml rejects double release, use after release and release during a
+borrow. It does not insert releases automatically. Prefer the callback
+APIs when exceptions could skip a manual release. To return an owner from
+a scope, use `Buffer.with_scope_unique` and return `Buffer.retain result`.
+An ordinary `with_scope` or `with_release` result loses uniqueness.
+
+```ocaml
+let first_output client executable host : Buffer.t @ unique =
+  Buffer.with_scope_unique (fun scope ->
+    let input = Buffer.of_bigarray_in scope client host in
+    let outputs = Executable.run_in scope executable (stack_ [:input:]) in
+    Buffer.retain (Iarray.get outputs 0) [@nontail])
+```
+
+### Execution results
+
+- `Executable.run_map` releases scoped inputs as soon as execution finishes.
+  Each output is borrowed by a callback and released before the next one.
+  If a callback raises, all remaining outputs are released. This is useful
+  when copying a batch of results back to the host.
+- `Executable.run_owned` returns a unique list. Pattern match on it to
+  obtain individual owners that you can borrow, release or pass on.
+- `Executable.run` and `run_iarray` return GC-managed arrays. Indexing
+  yields an alias. To migrate code that released individual array elements,
+  use `run_owned`, `run_map` or `run_in` instead.
+
+### Measuring device memory
 
 The last owner or in-flight operation to drop its reference destroys the
 PJRT buffer. Device work can delay physical reuse. CUDA may reserve freed
@@ -161,8 +198,8 @@ builder. Use a fresh builder for each computation, and avoid concurrent
 access to a builder. Transfers copy data. Execution waits for results and
 preserves input buffers. Compilation, transfers and execution release the
 OCaml runtime lock. An active transfer or execution holds a native reference
-to each borrowed buffer until it finishes. Releasing a handle from another
-domain before the borrow begins causes the call to fail safely.
+to each borrowed buffer until it finishes. For independent release across
+domains, give each domain its own handle using `Buffer.retain`.
 
 Shapes store immutable dimensions. The `_iarray` operations can borrow
 stack-allocated axes. The array APIs still snapshot mutable caller data.

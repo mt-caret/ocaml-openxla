@@ -82,7 +82,8 @@ end
 
 module Buffer : sig @@ portable
   type t : value mod portable contended
-  val of_bigarray : Client.t -> ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t @ local -> t
+  val of_bigarray : Client.t -> ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t @ local ->
+    t @ unique
   (** Copies host data; the host array can be mutated after this call returns. *)
 
   val to_bigarray : t @ local -> kind:('a, 'b) Bigarray.kind ->
@@ -90,31 +91,40 @@ module Buffer : sig @@ portable
   (** Returns a fresh C-layout array. The kind must match the buffer's type. *)
 
   val of_bf16_bits : Client.t ->
-    (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t @ local -> t
+    (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t @ local ->
+    t @ unique
   val to_bf16_bits : t @ local ->
     (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t
   (** Copy raw bfloat16 bit patterns without a numeric conversion. *)
 
   val shape : t @ local -> Shape.t
 
-  val retain : t @ local -> t
+  val retain : t @ local -> t @ unique
   (** Acquire an independent owner of the same device buffer without copying
       tensor data. Use this to keep a result beyond the end of a scope. *)
 
-  val release : t @ local -> unit
-  (** Drop this handle's ownership immediately. Idempotent. All OCaml aliases
-      of this handle become invalid. Other owners and active native operations
-      keep the storage alive. Access after release raises [Error]. *)
+  val release : t @ local unique -> unit
+  (** Consume this handle. Use [shape (borrow_ b)] and similar temporary
+      borrows before [release b]. OxCaml rejects later uses of [b].
+      Retained handles and active native operations keep the storage alive. *)
+
+  val with_release : t @ local unique -> (t @ local -> 'a) @ local once -> 'a
+  (** Transfer ownership to [with_release b f]. It lends the buffer to [f]
+      and releases it when [f] returns or raises. *)
 
   val reference_count : t @ local -> int
-  (** Snapshot of live owners, including temporary native borrows. Returns
-      zero for a released handle. For diagnostics only. *)
+  (** Snapshot of live owners, including temporary native borrows.
+      For diagnostics only. *)
 
   type scope
   val with_scope : (scope @ local -> 'a) @ local once -> 'a
   (** Release all handles registered with this scope on return or exception.
       Only the [_in] functions register handles. Scopes can be nested.
       The callback cannot return a borrowed handle directly. *)
+
+  val with_scope_unique : (scope @ local -> 'a @ unique) @ local once -> 'a @ unique
+  (** As [with_scope], preserving ownership of a unique result. Use this
+      with [retain] to return a buffer that can be released explicitly. *)
 
   val of_bigarray_in : scope @ local -> Client.t ->
     ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t @ local -> t @ local
@@ -283,13 +293,26 @@ module Executable : sig @@ portable
   val run : t -> Buffer.t array -> Buffer.t array
   (** Arguments are in parameter-index order and must belong to the compiling
       client. Results are in tuple order, or a singleton for [Computation.build].
-      Executables and input buffers can be reused across runs. *)
+      Executables and input buffers can be reused across runs. Array elements
+      are GC-managed. Use [run_owned], [run_in] or [run_map] for prompt release. *)
 
   val run_iarray : t -> Buffer.t iarray @ local -> Buffer.t array
   (** As [run], without copying the input array. Accepts stack-allocated arguments. *)
+
+  val run_owned : t -> Buffer.t iarray @ local -> Buffer.t list @ unique
+  (** Get independent owners in tuple order. Pattern match on the list to
+      borrow, transfer or release the individual outputs. *)
 
   val run_in : Buffer.scope @ local -> t -> Buffer.t iarray @ local ->
     Buffer.t iarray @ local
   (** Register every output with the scope. Use [Buffer.retain] to keep
       selected results. Inputs are borrowed for the duration of execution. *)
+
+  val run_map : t ->
+    inputs:(Buffer.scope @ local -> Buffer.t iarray @ local) @ local once ->
+    f:(int -> Buffer.t @ local -> 'a) @ local -> 'a iarray
+  (** Release scoped inputs as soon as execution finishes. For each output in
+      order, call [f] with its index and a borrowed buffer, then release it.
+      An exception releases all remaining outputs. [Buffer.retain] can keep an
+      independent owner beyond the callback. *)
 end

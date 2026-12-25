@@ -6,7 +6,7 @@ let input client x =
   |> genarray_of_array1
   |> Buffer.of_bigarray client
 
-let check buffer x =
+let check (buffer @ local) x =
   let actual = array1_of_genarray (Buffer.to_bigarray buffer ~kind:float32) in
   assert (Array1.dim actual = 2);
   assert (actual.{0} = x && actual.{1} = -.x)
@@ -17,27 +17,25 @@ let run client =
   let computation = Computation.build (Op.add (param 0) (param 1)) in
   let executable = Executable.compile client computation in
   let shared = input client 3. in
-  (* Race both the last owner and a separate handle to shared storage. *)
-  let handles = List.init 16 (fun i ->
-    if i mod 8 < 4 then input client 3. else Buffer.retain shared) in
-  let exercise side =
+  let worker_handle = Buffer.retain (borrow_ shared) in
+  let exercise side (handle @ local) =
     assert (String.length (Computation.to_hlo_text computation) > 0);
-    List.iteri (fun i handle ->
+    for i = 0 to 15 do
       let x = float_of_int (i + 32 * side) in
-      let arg = input client x in
-      let add b = (Executable.run executable [|b; arg|]).(0) in
-      check (add shared) (3. +. x);
-      (* One domain releases this handle while the other borrows it. Either
-         the borrow succeeds and stays valid, or release wins the race. *)
-      if i mod 2 = side then (
-        try
-          if i mod 4 < 2 then check handle 3.
-          else check (add handle) (3. +. x)
-        with Error message when String.ends_with ~suffix:"released" message -> ());
-      Buffer.release handle
-    ) handles
+      (* Each domain releases independent owners of the shared storage. *)
+      Buffer.with_release (Buffer.retain handle) (fun b ->
+        Buffer.with_release (input client x) (fun arg ->
+          let outputs = Executable.run_owned executable (stack_ [:b; arg:]) in
+          match outputs with
+          | [result] -> Buffer.with_release result (fun y -> check y (3. +. x) [@nontail])
+          | _ -> failwith "Expected one output") [@nontail])
+    done
   in
   (* This standalone test needs exactly one other domain. *)
-  let worker = (Domain.Safe.spawn [@alert "-do_not_spawn_domains"]) (fun () -> exercise 1) in
-  Fun.protect (fun () -> exercise 0) ~finally:(fun () -> Domain.join worker);
-  check shared 3.
+  let worker = (Domain.Safe.spawn [@alert "-do_not_spawn_domains"]) (fun () ->
+    Buffer.with_release worker_handle (exercise 1))
+  in
+  Buffer.with_release shared (fun b ->
+    Fun.protect (fun () -> exercise 0 b [@nontail]) ~finally:(fun () -> Domain.join worker);
+    assert (Buffer.reference_count b = 1);
+    check b 3. [@nontail])

@@ -7,36 +7,32 @@ let check (b @ local) =
   let a = array1_of_genarray (Buffer.to_bigarray b ~kind:float32) in
   assert (a.{0} = 1. && a.{1} = 2. && a.{2} = 3.)
 
-let released f =
+let expect_exit (f @ local once) =
   match f () with
-  | exception Error message when String.ends_with ~suffix:"released" message -> ()
-  | _ -> failwith "Expected use of a released handle to fail"
+  | exception Exit -> ()
+  | _ -> failwith "Expected callback to raise Exit"
 
-let program client =
+let program client n =
   let b = Builder.create "owned_results" in
-  let x = Op.parameter b ~index:0 (Shape.create_iarray F32 [:3:]) in
+  let x = Op.parameter b ~index:0 (Shape.create_iarray F32 [:n:]) in
   Executable.compile client (Computation.tuple [|x; Op.neg x|])
 
-let[@inline never] orphaned_owner b =
+let[@inline never] orphaned_owner (b @ local) =
   let ignored = Buffer.retain b in
   assert (Buffer.reference_count ignored = 2)
 
-let run client =
-  let e = program client in
-  let b = Buffer.of_bigarray client (host ()) in
-  let alias = b and retained = Buffer.retain b in
-  assert (Buffer.reference_count b = 2);
-  Buffer.release alias;
-  Buffer.release b;
-  assert (Buffer.reference_count b = 0);
-  assert (Buffer.reference_count retained = 1);
-  released (fun () -> Buffer.shape alias);
-  released (fun () -> Buffer.retain b);
-  released (fun () -> check b);
-  released (fun () -> Executable.run e [|b|]);
+let scopes client e (retained @ local) =
   check retained;
   orphaned_owner retained;
   Gc.compact ();
+  assert (Buffer.reference_count retained = 1);
+  Buffer.with_release (Buffer.retain retained) (fun b ->
+    assert (Buffer.reference_count b = 2);
+    check b [@nontail]);
+  assert (Buffer.reference_count retained = 1);
+  (match Buffer.with_release (Buffer.retain retained) (fun _ -> raise Exit) with
+   | exception Exit -> ()
+   | _ -> failwith "with_release swallowed an exception");
   assert (Buffer.reference_count retained = 1);
 
   (* A reference held by the caller makes scope cleanup observable without GC. *)
@@ -55,10 +51,9 @@ let run client =
     check a [@nontail]);
   assert (Buffer.reference_count retained = 1);
 
-  let escaped = Buffer.with_scope (fun scope ->
+  let escaped = Buffer.with_scope_unique (fun scope ->
     let x = Buffer.of_bigarray_in scope client (host ()) in
     let ys = Executable.run_in scope e (stack_ [:x:]) in
-    Buffer.release x;
     let first = Iarray.get ys 0 in
     let second = Iarray.get ys 1 in
     let a = array1_of_genarray (Buffer.to_bigarray second ~kind:float32) in
@@ -66,22 +61,70 @@ let run client =
     check first;
     Buffer.retain first [@nontail])
   in
-  assert (Buffer.reference_count escaped = 1);
+  assert (Buffer.reference_count (borrow_ escaped) = 1);
   Gc.compact ();
-  check escaped;
-  let outputs = Executable.run_iarray e (stack_ [:escaped:]) in
-  check outputs.(0);
-  Array.iter Buffer.release outputs;
+  check (borrow_ escaped);
+  let results =
+    let x = borrow_ escaped in
+    Executable.run_owned e (stack_ [:x:]) [@nontail]
+  in
   Buffer.release escaped;
-  Buffer.release retained;
+  (match results with
+   | [first; second] ->
+     check (borrow_ first);
+     Buffer.release first;
+     Buffer.with_release second (fun y ->
+       assert ((array1_of_genarray (Buffer.to_bigarray y ~kind:float32)).{1} = -2.))
+   | _ -> failwith "Expected two owners");
   let bits = genarray_of_array1 (Array1.of_array int16_unsigned c_layout [|0x3f80|]) in
+  Buffer.with_release (Buffer.of_bf16_bits client bits) (fun b ->
+    assert ((array1_of_genarray (Buffer.to_bf16_bits b)).{0} = 0x3f80));
   Buffer.with_scope (fun scope ->
     let b = Buffer.of_bf16_bits_in scope client bits in
     assert ((array1_of_genarray (Buffer.to_bf16_bits b)).{0} = 0x3f80))
 
+let mapped e (input @ local) =
+  let inputs (scope @ local) = exclave_
+    let x = Buffer.retain_in scope input in
+    assert (Buffer.reference_count input = 2);
+    [:x:]
+  in
+  let previous = ref None in
+  let check_released () =
+    assert (Buffer.reference_count input = 1);
+    Option.iter (fun b -> assert (Buffer.reference_count b = 1)) !previous
+  in
+  let f i (b @ local) =
+    check_released ();
+    previous := Some (Buffer.retain b);
+    assert (Buffer.reference_count b = 2);
+    let a = array1_of_genarray (Buffer.to_bigarray b ~kind:float32) in
+    assert (a.{1} = (if i = 0 then 2. else -2.));
+    i
+  in
+  assert (Executable.run_map e ~inputs ~f = [:0; 1:]);
+  check_released ();
+  expect_exit (fun () -> Executable.run_map e ~inputs ~f:(fun i b ->
+    ignore (f i b); raise Exit) [@nontail]);
+  check_released ();
+  expect_exit (fun () -> Executable.run_map e ~inputs:(fun scope ->
+    let _ = inputs scope in raise Exit) ~f [@nontail]);
+  check_released () [@nontail]
+
+let run client =
+  let e = program client 3 in
+  let b = Buffer.of_bigarray client (host ()) in
+  let retained = Buffer.retain (borrow_ b) in
+  assert (Buffer.reference_count (borrow_ b) = 2);
+  Buffer.release b;
+  assert (Buffer.reference_count (borrow_ retained) = 1);
+  scopes client e (borrow_ retained);
+  Buffer.release retained;
+  Buffer.with_release (Buffer.of_bigarray client (host ())) (mapped e)
+
 let device_memory client =
-  (* Fence the upload with a read. Check allocator usage while holding a
-     strong reference to the released OCaml handle, without forcing a GC. *)
+  (* Fence the upload with a read. Check allocator usage without forcing
+     a GC between ownership transitions. *)
   let bytes () = Option.get (Client.bytes_in_use client) in
   match Client.bytes_in_use client with
   | None -> print_endline "PJRT allocator statistics unavailable"
@@ -92,16 +135,15 @@ let device_memory client =
     Gc.full_major ();
     let before = bytes () in
     let b = Buffer.of_bigarray client host in
-    ignore (Buffer.to_bigarray b ~kind:float32);
+    ignore (Buffer.to_bigarray (borrow_ b) ~kind:float32);
     let live = bytes () in
-    let hold = Buffer.retain b in
+    let hold = Buffer.retain (borrow_ b) in
     Buffer.release b;
     let retained = bytes () in
     Buffer.release hold;
     let after = bytes () in
     Printf.printf "PJRT bytes before=%Ld live=%Ld retained=%Ld released=%Ld\n%!"
       before live retained after;
-    assert (Buffer.reference_count hold = 0);
     let expected = Int64.of_int (size * 4) in
     assert (Int64.sub live before >= expected);
     assert (Int64.sub retained after >= expected);
@@ -115,4 +157,15 @@ let device_memory client =
        | () -> assert (i mod 2 = 1)
        | exception Exit -> assert (i mod 2 = 0));
       assert (bytes () = after)
-    done
+    done;
+    let e = program client size in
+    let inputs (scope @ local) = exclave_
+      let input = Buffer.of_bigarray_in scope client host in
+      [:input:]
+    in
+    let baseline = bytes () in
+    (* The first callback raises, leaving another output still to release. *)
+    expect_exit (fun () -> Executable.run_map e ~inputs ~f:(fun _ _ -> raise Exit));
+    assert (bytes () = baseline);
+    ignore (Executable.run_map e ~inputs ~f:(fun _ b -> Buffer.shape b));
+    assert (bytes () = baseline)
