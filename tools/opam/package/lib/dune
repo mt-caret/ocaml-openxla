@@ -2,9 +2,14 @@
  (name openxla)
  (public_name openxla)
  (private_modules raw)
- (libraries bigarray)
+ (libraries base bigarray)
  (foreign_stubs
   (language c)
   (names raw_stubs)
-  (flags :standard -D_GNU_SOURCE -Wall -Wextra -Werror=implicit-function-declaration))
+  (flags
+   :standard
+   -D_GNU_SOURCE
+   -Wall
+   -Wextra
+   -Werror=implicit-function-declaration))
  (c_library_flags -ldl -lpthread))

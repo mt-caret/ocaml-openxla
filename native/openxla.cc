@@ -453,6 +453,51 @@ int Gather(void* operand, int axis, void* indices, void** out) {
     return SaveOp(a.builder, xla::Gather(a.value, i.value, dims, sizes), out);
   });
 }
+int IndexAdd(void* operand, int axis, void* indices, void* updates, void** out) {
+  return Guard([&]() -> absl::Status {
+    auto& a = *static_cast<Op*>(operand);
+    auto& i = *static_cast<Op*>(indices);
+    auto& u = *static_cast<Op*>(updates);
+    if (a.builder != i.builder || a.builder != u.builder)
+      return Invalid("Index add operands belong to different builders");
+    CHECK_STATUS(Active(a.builder));
+    TRY(shape, a.builder->value.GetShape(a.value));
+    const int rank = shape.dimensions().size();
+    if (axis < 0 || axis >= rank) return Invalid("Index add axis out of range");
+    TRY(index_shape, a.builder->value.GetShape(i.value));
+    if (index_shape.dimensions(0) == 0) return SaveOp(a.builder, a.value, out);
+    // The index vector enumerates slices along one axis. All other
+    // dimensions form the update window, in the same order as the input.
+    xla::ScatterDimensionNumbers dims;
+    dims.set_index_vector_dim(1);
+    dims.add_scatter_dims_to_operand_dims(axis);
+    dims.add_inserted_window_dims(axis);
+    for (int d = 0; d < rank; ++d) {
+      if (d != axis) dims.add_update_window_dims(d);
+    }
+    xla::XlaBuilder add("index_add");
+    auto scalar = xla::ShapeUtil::MakeShape(shape.element_type(), {});
+    auto left = xla::Parameter(&add, 0, scalar, "left");
+    auto right = xla::Parameter(&add, 1, scalar, "right");
+    TRY(computation, add.Build(xla::Add(left, right)));
+    return SaveOp(a.builder, xla::Scatter(a.value, i.value, u.value, computation, dims), out);
+  });
+}
+int Concatenate(void* const* operands, int count, int axis, void** out) {
+  return Guard([&]() -> absl::Status {
+    if (count < 1) return Invalid("Concatenation needs at least one operand");
+    auto& builder = static_cast<Op*>(operands[0])->builder;
+    CHECK_STATUS(Active(builder));
+    std::vector<xla::XlaOp> values;
+    values.reserve(count);
+    for (int i = 0; i < count; ++i) {
+      auto& op = *static_cast<Op*>(operands[i]);
+      if (op.builder != builder) return Invalid("Concatenation operands belong to different builders");
+      values.push_back(op.value);
+    }
+    return SaveOp(builder, xla::ConcatInDim(&builder->value, values, axis), out);
+  });
+}
 int Reshape(void* operand, int rank, const int64_t* dims, void** out) {
   return Guard([&]() -> absl::Status {
     auto& a = *static_cast<Op*>(operand);
@@ -683,7 +728,8 @@ const ox_api api = {
     sizeof(ox_api), Error, Destroy, ClientCreate, GpuCreate, ClientInfo, ClientDeviceCount,
     ClientBytesInUse, BufferCreate, BufferRetain, BufferRelease, BufferReferenceCount,
     BufferDonatedParameter, BufferShape, BufferCopy, BuilderCreate, Parameter, Constant,
-    Binary, Unary, Select, Slice, Gather, Reshape, Transpose, Broadcast, Reduce, Convert, OpShape,
+    Binary, Unary, Select, Slice, Gather, IndexAdd, Concatenate, Reshape, Transpose,
+    Broadcast, Reduce, Convert, OpShape,
     ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute};
 }  // namespace
 

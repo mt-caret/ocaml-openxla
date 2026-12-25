@@ -1,18 +1,31 @@
 (lang dune 3.17)
+
 (name openxla)
+
 (subst disabled)
+
 (generate_opam_files true)
-(source (github mt-caret/ocaml-openxla))
+
+(source
+ (github mt-caret/ocaml-openxla))
+
 (authors "Masayuki Takeda")
+
 (maintainers "Masayuki Takeda")
+
 (license MIT)
+
 (package
  (name openxla)
  (synopsis "OCaml bindings to OpenXLA for CPU and CUDA")
  (depends
-  (ocaml (>= 5.4))
+  (ocaml
+   (>= 5.4))
   oxcaml
+  base
   dune
   ppx_c_bindings
+  ppx_jane
   ppxlib
+  (ocamlformat :with-dev-setup)
   (toplevel_expect_test :with-test)))

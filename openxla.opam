@@ -9,9 +9,12 @@ bug-reports: "https://github.com/mt-caret/ocaml-openxla/issues"
 depends: [
   "ocaml" {>= "5.4"}
   "oxcaml"
+  "base"
   "dune" {>= "3.17"}
   "ppx_c_bindings"
+  "ppx_jane"
   "ppxlib"
+  "ocamlformat" {with-dev-setup}
   "toplevel_expect_test" {with-test}
   "odoc" {with-doc}
 ]

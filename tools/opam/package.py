@@ -20,15 +20,18 @@ def stage(dest, version):
         shutil.copyfile(HERE / "package" / name, dest / name)
     with (dest / "dune-project").open("a") as project:
         project.write(f"\n(version {version})\n")
-    for source in ("LICENSE", "lib/interop.h", "lib/openxla.ml", "lib/openxla.mli"):
+    for source in ("LICENSE", "lib/interop.h", "lib/openxla.mli", "lib/raw.mli"):
         shutil.copyfile(ROOT / source, dest / source)
     lib = dest / "lib"
     shutil.copyfile(ROOT / "native/openxla.h", lib / "openxla.h")
     shutil.copyfile(BUILD / "lib/raw_stubs.c", lib / "raw_stubs.c")
-    # Generate both halves with the filename raw.ml, which determines C symbols.
-    expanded = subprocess.check_output(
-        [BUILD / "tools/opam/expand.exe", "-impl", "raw.ml"], cwd=ROOT / "lib")
-    (lib / "raw.ml").write_bytes(expanded)
+    # Keep raw.ml's basename, which determines C symbols. Omit the development
+    # module timer so the generated library needs only Base at runtime.
+    for name in ("raw.ml", "openxla.ml"):
+        expanded = subprocess.check_output(
+            [BUILD / "tools/opam/expand.exe", "-dont-apply", "module_timer", "-impl", name],
+            cwd=ROOT / "lib")
+        (lib / name).write_bytes(expanded)
     subprocess.run(["dune", "build", "--root", ".", "openxla.opam"], cwd=dest, check=True)
     subprocess.run(["opam", "lint", "openxla.opam"], cwd=dest, check=True)
 
