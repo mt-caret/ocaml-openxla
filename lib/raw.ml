@@ -288,6 +288,28 @@ let gather operand axis indices =
     RETURN_OP(gather, OP(%{operand:op value}), Int_val(%{axis:int value}), OP(%{indices:op value}));
   |} : op value)]
 
+let index_add operand axis indices updates =
+  [%c.alloc ({|
+    RETURN_OP(index_add, OP(%{operand:op value}), Int_val(%{axis:int value}),
+              OP(%{indices:op value}), OP(%{updates:op value}));
+  |} : op value)]
+
+let concatenate (operands @ local) axis =
+  [%c.alloc ({|
+    CAMLlocal1(result);
+    mlsize_t count = Wosize_val(%{operands:op iarray local_value});
+    if (count < 1 || count > INT_MAX) caml_invalid_argument("Openxla: invalid operand count");
+    result = allocate_handle(OX_OP, 1024);
+    for (mlsize_t i = 0; i < count; ++i) (void)OP(Field(%{operands}, i));
+    void **values = malloc(count * sizeof(void *));
+    if (!values) caml_raise_out_of_memory();
+    for (mlsize_t i = 0; i < count; ++i) values[i] = OP(Field(%{operands}, i));
+    int status = api->concatenate(values, count, Int_val(%{axis:int value}), &Handle(result)->pointer);
+    free(values);
+    check(status);
+    CAMLreturn(result);
+  |} : op value)]
+
 let reshape operand (dims @ local) =
   [%c.alloc ({|
     CAMLreturn(axis_op(api->reshape, %{operand:op value}, %{dims:int iarray local_value}));

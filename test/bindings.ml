@@ -361,6 +361,7 @@ let () =
   else if Array.length Sys.argv > 1 && Sys.argv.(1) = "--bytecode-smoke" then (
     let client = Client.cpu () in
     vector_add client;
+    Indexing.run client;
     Donation.run client;
     print_endline "Bytecode bindings: passed")
   else (
@@ -380,7 +381,7 @@ let () =
       "vector addition and executable reuse", (fun () -> vector_add client);
       "matrix multiplication, transpose and reductions", (fun () -> matrix_math client);
       "batched matrix products and vectors", (fun () -> Batched.run client);
-      "slicing and index selection", (fun () -> Indexing.run client);
+      "slicing, concatenation, index selection and addition", (fun () -> Indexing.run client);
       "reductions and stable softmax", (fun () -> Reductions.run client);
       "immutable metadata and borrowed arguments", (fun () -> Metadata.run client);
       "buffer scopes, retain and release", (fun () -> Ownership.run client);

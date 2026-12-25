@@ -226,21 +226,56 @@ module Op = struct
     Raw.slice op starts limits strides
   let slice ?strides op ~starts ~limits =
     slice_iarray ?strides:(Option.map snapshot strides) op ~starts:(snapshot starts) ~limits:(snapshot limits)
-  let index_select op ~axis ~indices =
-    let input = shape op and index_shape = shape indices in
+  let normalize_axis input axis =
     let rank = Shape.rank input in
     let axis = if axis < 0 then axis + rank else axis in
-    if axis < 0 || axis >= rank then invalid_arg "Openxla.Op.index_select: axis out of range";
+    if axis < 0 || axis >= rank then invalid_arg "Openxla.Op: axis out of range";
+    axis
+  let indexed_shape input ~axis ~indices =
+    let index_shape = shape indices in
     (match Shape.rank index_shape, Shape.element_type index_shape with
      | 1, (S32 | S64) -> ()
-     | _ -> invalid_arg "Openxla.Op.index_select: expected a vector of S32 or S64 indices");
+     | _ -> invalid_arg "Openxla.Op: expected a vector of S32 or S64 indices");
     let size = Shape.dim input axis and count = Shape.num_elements index_shape in
     if size = 0 && count > 0 then
-      invalid_arg "Openxla.Op.index_select: cannot select from an empty axis";
-    if count > size then (
-      let dims = Iarray.init rank (fun i -> if i = axis then count else Shape.dim input i) in
-      ignore (check_dims (Shape.element_type input) dims));
+      invalid_arg "Openxla.Op: cannot index an empty axis";
+    Shape.create_iarray (Shape.element_type input)
+      (Iarray.init (Shape.rank input) (fun i -> if i = axis then count else Shape.dim input i))
+  let index_select op ~axis ~indices =
+    let input = shape op in
+    let axis = normalize_axis input axis in
+    ignore (indexed_shape input ~axis ~indices);
     Raw.gather op axis indices
+  let index_add op ~axis ~indices ~updates =
+    let input = shape op in
+    let axis = normalize_axis input axis in
+    if Shape.element_type input = Pred then
+      invalid_arg "Openxla.Op.index_add: expected a numeric input";
+    if shape updates <> indexed_shape input ~axis ~indices then
+      invalid_arg "Openxla.Op.index_add: updates must match the indexed shape and element type";
+    Raw.index_add op axis indices updates
+  let concatenate operands ~axis =
+    let operands = Iarray.of_array operands in
+    if Iarray.length operands = 0 then
+      invalid_arg "Openxla.Op.concatenate: expected at least one operand";
+    let first = shape (Iarray.get operands 0) in
+    let rank = Shape.rank first and axis = normalize_axis first axis in
+    let size = ref (Shape.dim first axis) in
+    for i = 1 to Iarray.length operands - 1 do
+      let next = shape (Iarray.get operands i) in
+      if Shape.rank next <> rank || Shape.element_type next <> Shape.element_type first then
+        invalid_arg "Openxla.Op.concatenate: operands must have the same rank and element type";
+      for d = 0 to rank - 1 do
+        if d <> axis && Shape.dim first d <> Shape.dim next d then
+          invalid_arg "Openxla.Op.concatenate: non-concatenated dimensions must match"
+      done;
+      let length = Shape.dim next axis in
+      if length > max_int - !size then invalid_arg "Openxla.Op.concatenate: dimension overflow";
+      size := !size + length
+    done;
+    let dims = Iarray.init rank (fun i -> if i = axis then !size else Shape.dim first i) in
+    ignore (check_dims (Shape.element_type first) dims);
+    Raw.concatenate operands axis
   let reshape_iarray op (dims @ local) =
     ignore (check_dims (Shape.element_type (shape op)) dims);
     Raw.reshape op dims

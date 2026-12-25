@@ -221,6 +221,16 @@ module Op : sig
       XLA clamps out-of-range indices to the nearest valid index. Selecting
       from an empty axis requires an empty index vector. *)
 
+  val index_add : t -> axis:int -> indices:t -> updates:t -> t
+  (** Add slices of [updates] to a numeric input along [axis]. The shape and
+      element type of [updates] must match [index_select] with the same [S32]
+      or [S64] vector. Repeated indices accumulate in unspecified order.
+      XLA drops out-of-range updates. Negative axes count from the end. *)
+
+  val concatenate : t array -> axis:int -> t
+  (** Join one or more tensors along [axis]. Element types and all other
+      dimensions must match. Negative axes count from the end. *)
+
   val reshape : t -> int array -> t
   val transpose : t -> int array -> t
   (** The array is a permutation of input axes. *)
