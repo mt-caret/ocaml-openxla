@@ -114,6 +114,11 @@ For a custom layout, set `OPENXLA_LIBRARY=/path/to/libopenxla.so` or call
 `Openxla.Backend.load` before the first native operation. The backend and
 plugin stay loaded until process exit.
 
+Build the OCaml library and the native adapter from the same revision.
+After an ABI change, rebuild both and restart any processes that loaded the
+old library. The loader rejects an incompatible adapter before running a
+computation. See the [opam release plan](opam-release.md) for packaging.
+
 ## Binding design
 
 [The OCaml interface](../lib/openxla.mli) exposes opaque handles. The

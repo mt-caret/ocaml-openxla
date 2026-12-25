@@ -1,0 +1,6 @@
+(data_only_dirs package)
+
+(executable
+ (name expand)
+ (libraries ppx_openxla ppxlib)
+ (link_flags -linkall))
