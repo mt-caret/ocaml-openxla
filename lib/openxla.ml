@@ -117,7 +117,6 @@ module Op = struct
   let min = Raw.binary 4
   let max = Raw.binary 5
   let dot = Raw.binary 6
-  let matmul = dot
   let eq = Raw.binary 7
   let ne = Raw.binary 8
   let lt = Raw.binary 9
@@ -152,6 +151,31 @@ module Op = struct
     let z = exp (neg (abs x)) in
     select ~mask:(ge x (zeros_like x)) ~on_true:one ~on_false:z
     |> fun numerator -> div numerator (add one z)
+  let slice ?strides op ~starts ~limits =
+    let dims = Shape.dims (shape op) in
+    let rank = Array.length dims in
+    let strides = match strides with Some s -> s | None -> Array.make rank 1 in
+    if Array.length starts <> rank || Array.length limits <> rank || Array.length strides <> rank then
+      invalid_arg "Openxla.Op.slice: expected one start, limit and stride per axis";
+    Array.iteri (fun i size ->
+      if starts.(i) < 0 || starts.(i) > limits.(i) || limits.(i) > size then
+        invalid_arg "Openxla.Op.slice: expected 0 <= start <= limit <= dimension size";
+      if strides.(i) <= 0 then invalid_arg "Openxla.Op.slice: strides must be positive") dims;
+    Raw.slice op starts limits strides
+  let index_select op ~axis ~indices =
+    let input = shape op and index_shape = shape indices in
+    let rank = Shape.rank input in
+    let axis = if axis < 0 then axis + rank else axis in
+    if axis < 0 || axis >= rank then invalid_arg "Openxla.Op.index_select: axis out of range";
+    (match Shape.rank index_shape, Shape.element_type index_shape with
+     | 1, (S32 | S64) -> ()
+     | _ -> invalid_arg "Openxla.Op.index_select: expected a vector of S32 or S64 indices");
+    let dims = Shape.dims input and count = Shape.num_elements index_shape in
+    if dims.(axis) = 0 && count > 0 then
+      invalid_arg "Openxla.Op.index_select: cannot select from an empty axis";
+    dims.(axis) <- count;
+    ignore (Shape.create (Shape.element_type input) dims);
+    Raw.gather op axis indices
   let reshape op dims =
     ignore (Shape.create (Shape.element_type (shape op)) dims);
     Raw.reshape op dims
@@ -176,19 +200,97 @@ module Op = struct
     Array.iteri (fun i axis ->
       if i > 0 && axes.(i - 1) >= axis then invalid_arg "Openxla: broadcast axes must be increasing") axes;
     Raw.broadcast op dims axes
-  let reduce_sum ?(keep_dims = false) op ~axes =
+  let convert op dtype = Raw.convert op (Element_type.to_int dtype)
+
+  let with_float_accumulator dtype op f =
+    match (dtype : Element_type.t) with
+    | F16 | BF16 -> convert (f (convert op F32)) dtype
+    | F32 | F64 -> f op
+    | _ -> invalid_arg "Openxla: expected floating-point input"
+
+  type reduction = Sum | Prod | Min | Max | All | Any | Mean
+  let reduce operation ?(keep_dims = false) op ~axes =
     let input = shape op in
-    if Shape.element_type input = Pred then
-      invalid_arg "Openxla.Op.reduce_sum: convert predicate input to a numeric type";
+    let dtype = Shape.element_type input in
     let rank = Shape.rank input in
     let axes = Array.map (fun axis -> if axis < 0 then rank + axis else axis) axes in
     check_axes ~rank axes;
-    let result = Raw.reduce_sum op axes in
+    let apply code x = if axes = [||] then x else Raw.reduce code x axes in
+    let result = match operation with
+      | (All | Any) when dtype <> Pred ->
+        invalid_arg "Openxla: logical reduction requires predicate input"
+      | (Sum | Prod | Min | Max) when dtype = Pred ->
+        invalid_arg "Openxla: convert predicate input to a numeric type"
+      | Sum -> apply 0 op
+      | Prod -> apply 1 op
+      | Min -> apply 2 op
+      | Max -> apply 3 op
+      | All -> apply 4 op
+      | Any -> apply 5 op
+      | Mean -> with_float_accumulator dtype op (apply 6)
+    in
     if not keep_dims then result else
       let dims = Shape.dims input in
       Array.iter (fun axis -> dims.(axis) <- 1) axes;
       reshape result dims
-  let convert op dtype = Raw.convert op (Element_type.to_int dtype)
+  let reduce_sum = reduce Sum
+  let reduce_prod = reduce Prod
+  let reduce_min = reduce Min
+  let reduce_max = reduce Max
+  let reduce_all = reduce All
+  let reduce_any = reduce Any
+  let reduce_mean = reduce Mean
+
+  let normalize ~logarithmic ?(axis = -1) op =
+    let input = shape op in
+    let dims = Shape.dims input and axes = Array.init (Shape.rank input) Fun.id in
+    let expand x = broadcast_in_dim x ~dims ~axes in
+    with_float_accumulator (Shape.element_type input) op (fun x ->
+      let shifted = sub x (expand (reduce_max ~keep_dims:true x ~axes:[|axis|])) in
+      let weights = exp shifted in
+      let total = reduce_sum ~keep_dims:true weights ~axes:[|axis|] in
+      if logarithmic then sub shifted (expand (log total))
+      else div weights (expand total))
+  let softmax = normalize ~logarithmic:false
+  let log_softmax = normalize ~logarithmic:true
+
+  let matmul lhs rhs =
+    let left = Shape.dims (shape lhs) and right = Shape.dims (shape rhs) in
+    let l = Array.length left and r = Array.length right in
+    if l = 0 || r = 0 then invalid_arg "Openxla.Op.matmul: scalar operand";
+    let rank = Stdlib.max l r in
+    if rank <= 2 then dot lhs rhs else (
+      let m = if l = 1 then 1 else left.(l - 2) in
+      let k = left.(l - 1) in
+      let n = if r = 1 then 1 else right.(r - 1) in
+      if k <> right.(if r = 1 then 0 else r - 2) then
+        invalid_arg "Openxla.Op.matmul: contracting dimensions differ";
+      (* Align batch axes from the right. A missing axis behaves like size 1. *)
+      let batch_dim dims i =
+        let j = i + Array.length dims - rank in
+        if j < 0 then 1 else dims.(j)
+      in
+      let batch = Array.init (rank - 2) (fun i ->
+        match batch_dim left i, batch_dim right i with
+        | 1, d | d, 1 -> d
+        | a, b when a = b -> a
+        | _ -> invalid_arg "Openxla.Op.matmul: incompatible batch dimensions") in
+      let expand op input rows cols ~vector_axis =
+        let dims = Array.append batch [|rows; cols|] in
+        if dims = input then op else
+          let len = Array.length input in
+          let axes = if len = 1 then [|vector_axis|]
+            else Array.init len (fun i -> rank - len + i) in
+          broadcast_in_dim op ~dims ~axes
+      in
+      (* Broadcast vectors directly as a row on the left or a column on the
+         right. Only the synthetic matrix dimension is removed afterwards. *)
+      let a = expand lhs left m k ~vector_axis:(rank - 1) in
+      let b = expand rhs right k n ~vector_axis:(rank - 2) in
+      let result = Raw.binary 17 a b in
+      if l = 1 then reshape result (Array.append batch [|n|])
+      else if r = 1 then reshape result (Array.append batch [|m|])
+      else result)
 end
 
 module Computation = struct

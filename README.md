@@ -4,8 +4,9 @@ Build [OpenXLA](https://openxla.org/) computations in OCaml, compile them
 for a CPU or an NVIDIA GPU, and run them on Bigarray data. Dune builds XLA
 from the source pinned in [vendor/openxla](vendor/openxla).
 
-The [API](lib/openxla.mli) covers arithmetic, comparisons, masking, matrix
-products, reshaping, broadcasting, transposition, reductions, and conversions.
+The [API](lib/openxla.mli) covers arithmetic, comparisons, masking, batched
+matrix products, slicing, index selection, reshaping, broadcasting,
+transposition, reductions, softmax, and conversions.
 It supports predicates, signed and unsigned 8- and 16-bit integers, signed
 32- and 64-bit integers, float16, bfloat16, float32, and float64.
 

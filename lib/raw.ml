@@ -189,6 +189,21 @@ let select mask on_true on_false =
     RETURN_OP(select, OP(%{mask:op value}), OP(%{on_true:op value}), OP(%{on_false:op value}));
   |} : op value)]
 
+let slice operand starts limits strides =
+  [%c.alloc ({|
+    int64_t start[OX_MAX_RANK], limit[OX_MAX_RANK], stride[OX_MAX_RANK];
+    int rank = dimensions(%{starts:int array value}, start);
+    if (dimensions(%{limits:int array value}, limit) != rank ||
+        dimensions(%{strides:int array value}, stride) != rank)
+      caml_invalid_argument("Openxla: slice arrays must have equal lengths");
+    RETURN_OP(slice, OP(%{operand:op value}), rank, start, limit, stride);
+  |} : op value)]
+
+let gather operand axis indices =
+  [%c.alloc ({|
+    RETURN_OP(gather, OP(%{operand:op value}), Int_val(%{axis:int value}), OP(%{indices:op value}));
+  |} : op value)]
+
 let reshape operand dims =
   [%c.alloc ({|
     CAMLreturn(axis_op(api->reshape, %{operand:op value}, %{dims:int array value}));
@@ -199,9 +214,11 @@ let transpose operand axes =
     CAMLreturn(axis_op(api->transpose, %{operand:op value}, %{axes:int array value}));
   |} : op value)]
 
-let reduce_sum operand axes =
+let reduce operation operand axes =
   [%c.alloc ({|
-    CAMLreturn(axis_op(api->reduce_sum, %{operand:op value}, %{axes:int array value}));
+    int64_t dims[OX_MAX_RANK];
+    int count = dimensions(%{axes:int array value}, dims);
+    RETURN_OP(reduce, Int_val(%{operation:int value}), OP(%{operand:op value}), count, dims);
   |} : op value)]
 
 let broadcast operand dims axes =

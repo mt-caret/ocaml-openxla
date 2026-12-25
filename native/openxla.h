@@ -5,9 +5,13 @@
 #include <stdint.h>
 
 /* Private, versioned C boundary. C++ objects never cross into OCaml. */
-#define OX_ABI_VERSION 2
+#define OX_ABI_VERSION 3
 #define OX_MAX_RANK 16
 enum ox_kind { OX_CLIENT, OX_BUILDER, OX_OP, OX_COMPUTATION, OX_BUFFER, OX_EXECUTABLE };
+enum ox_reduction {
+  OX_REDUCE_SUM, OX_REDUCE_PROD, OX_REDUCE_MIN, OX_REDUCE_MAX,
+  OX_REDUCE_ALL, OX_REDUCE_ANY, OX_REDUCE_MEAN
+};
 enum ox_dtype {
   OX_F32, OX_F64, OX_S32, OX_S64, OX_PRED, OX_S8, OX_U8, OX_S16, OX_U16,
   OX_F16, OX_BF16
@@ -23,7 +27,8 @@ static inline int ox_width(int dtype) {
 }
 enum ox_binary {
   OX_ADD, OX_SUB, OX_MUL, OX_DIV, OX_MIN, OX_MAX, OX_DOT,
-  OX_EQ, OX_NE, OX_LT, OX_LE, OX_GT, OX_GE, OX_AND, OX_OR, OX_XOR, OX_POW
+  OX_EQ, OX_NE, OX_LT, OX_LE, OX_GT, OX_GE, OX_AND, OX_OR, OX_XOR, OX_POW,
+  OX_BATCH_MATMUL
 };
 enum ox_unary {
   OX_NEG, OX_EXP, OX_LOG, OX_TANH, OX_SQRT, OX_ABS,
@@ -60,11 +65,14 @@ typedef struct {
   int (*binary)(int operation, void *lhs, void *rhs, void **out);
   int (*unary)(int operation, void *operand, void **out);
   int (*select)(void *mask, void *when_true, void *when_false, void **out);
+  int (*slice)(void *operand, int rank, const int64_t *starts, const int64_t *limits,
+               const int64_t *strides, void **out);
+  int (*gather)(void *operand, int axis, void *indices, void **out);
   int (*reshape)(void *operand, int rank, const int64_t *dims, void **out);
   int (*transpose)(void *operand, int rank, const int64_t *permutation, void **out);
   int (*broadcast)(void *operand, int rank, const int64_t *dims,
                    int axes_count, const int64_t *axes, void **out);
-  int (*reduce_sum)(void *operand, int count, const int64_t *axes, void **out);
+  int (*reduce)(int operation, void *operand, int count, const int64_t *axes, void **out);
   int (*convert)(void *operand, int dtype, void **out);
   int (*op_shape)(void *operand, ox_shape *out);
   int (*computation_build)(void *const *roots, int count, int tuple, void **out);

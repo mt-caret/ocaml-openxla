@@ -375,6 +375,9 @@ let () =
     let tests = [
       "vector addition and executable reuse", (fun () -> vector_add client);
       "matrix multiplication, transpose and reductions", (fun () -> matrix_math client);
+      "batched matrix products and vectors", (fun () -> Batched.run client);
+      "slicing and index selection", (fun () -> Indexing.run client);
+      "reductions and stable softmax", (fun () -> Reductions.run client);
       "broadcasts and arithmetic", (fun () -> broadcasts_and_unary client);
       "integer precision and scalars", (fun () -> integers_and_scalars client);
       "constants and empty tensors", (fun () -> constant_and_empty client);

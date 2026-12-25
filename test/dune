@@ -1,6 +1,6 @@
 (executable
  (name bindings)
- (modules bindings)
+ (modules bindings batched indexing reductions)
  (modes byte exe)
  (libraries openxla bigarray threads))
 

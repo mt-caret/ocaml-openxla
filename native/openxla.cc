@@ -286,6 +286,23 @@ int Binary(int operation, void* lhs, void* rhs, void** out) {
       case OX_MIN: value = xla::Min(a.value, b.value); break;
       case OX_MAX: value = xla::Max(a.value, b.value); break;
       case OX_DOT: value = xla::Dot(a.value, b.value); break;
+      case OX_BATCH_MATMUL: {
+        // The OCaml side already broadcast both operands to the same batch shape.
+        TRY(left, a.builder->value.GetShape(a.value));
+        TRY(right, b.builder->value.GetShape(b.value));
+        const int rank = left.dimensions().size();
+        if (rank < 3 || left.dimensions().size() != right.dimensions().size())
+          return Invalid("Batched matrix multiplication requires matching ranks of at least three");
+        xla::DotDimensionNumbers dims;
+        for (int i = 0; i < rank - 2; ++i) {
+          dims.add_lhs_batch_dimensions(i);
+          dims.add_rhs_batch_dimensions(i);
+        }
+        dims.add_lhs_contracting_dimensions(rank - 1);
+        dims.add_rhs_contracting_dimensions(rank - 2);
+        value = xla::DotGeneral(a.value, b.value, dims);
+        break;
+      }
       case OX_EQ: value = xla::Eq(a.value, b.value); break;
       case OX_NE: value = xla::Ne(a.value, b.value); break;
       case OX_LT: value = xla::Lt(a.value, b.value); break;
@@ -338,6 +355,38 @@ int Select(void* mask, void* when_true, void* when_false, void** out) {
     return SaveOp(p.builder, xla::Select(p.value, a.value, b.value), out);
   });
 }
+int Slice(void* operand, int rank, const int64_t* starts, const int64_t* limits,
+          const int64_t* strides, void** out) {
+  return Guard([&]() -> absl::Status {
+    auto& a = *static_cast<Op*>(operand);
+    CHECK_STATUS(Active(a.builder));
+    const size_t n = static_cast<size_t>(rank);
+    return SaveOp(a.builder, xla::Slice(a.value, {starts, n}, {limits, n}, {strides, n}), out);
+  });
+}
+int Gather(void* operand, int axis, void* indices, void** out) {
+  return Guard([&]() -> absl::Status {
+    auto& a = *static_cast<Op*>(operand);
+    auto& i = *static_cast<Op*>(indices);
+    if (a.builder != i.builder) return Invalid("Gather operands belong to different builders");
+    CHECK_STATUS(Active(a.builder));
+    TRY(shape, a.builder->value.GetShape(a.value));
+    const int rank = shape.dimensions().size();
+    if (axis < 0 || axis >= rank) return Invalid("Gather axis out of range");
+    // Each scalar index selects one slice. Collapse its singleton dimension
+    // so the index vector replaces the selected axis in the result.
+    xla::GatherDimensionNumbers dims;
+    dims.set_index_vector_dim(1);
+    dims.add_start_index_map(axis);
+    dims.add_collapsed_slice_dims(axis);
+    std::vector<int64_t> sizes(shape.dimensions().begin(), shape.dimensions().end());
+    if (sizes[axis] != 0) sizes[axis] = 1;
+    for (int d = 0; d < rank; ++d) {
+      if (d != axis) dims.add_offset_dims(d);
+    }
+    return SaveOp(a.builder, xla::Gather(a.value, i.value, dims, sizes), out);
+  });
+}
 int Reshape(void* operand, int rank, const int64_t* dims, void** out) {
   return Guard([&]() -> absl::Status {
     auto& a = *static_cast<Op*>(operand);
@@ -360,20 +409,58 @@ int Broadcast(void* operand, int rank, const int64_t* dims, int count, const int
         {axes, static_cast<size_t>(count)}), out);
   });
 }
-int ReduceSum(void* operand, int count, const int64_t* axes, void** out) {
+int Reduce(int operation, void* operand, int count, const int64_t* axes, void** out) {
   return Guard([&]() -> absl::Status {
     auto& a = *static_cast<Op*>(operand);
     CHECK_STATUS(Active(a.builder));
     TRY(shape, a.builder->value.GetShape(a.value));
-    auto scalar = xla::ShapeUtil::MakeShape(shape.element_type(), {});
-    auto zero = xla::Literal::CreateFromShape(scalar);
-    std::memset(zero.untyped_data(), 0, zero.size_bytes());
-    xla::XlaBuilder reducer("sum");
+    auto type = shape.element_type();
+    auto* builder = &a.builder->value;
+    auto scalar = xla::ShapeUtil::MakeShape(type, {});
+    xla::XlaBuilder reducer(operation == OX_REDUCE_SUM ? "sum" : "reducer");
     auto left = xla::Parameter(&reducer, 0, scalar, "left");
     auto right = xla::Parameter(&reducer, 1, scalar, "right");
-    TRY(computation, reducer.Build(xla::Add(left, right)));
-    return SaveOp(a.builder, xla::Reduce(a.value, xla::ConstantLiteral(&a.builder->value, zero),
-        computation, {axes, static_cast<size_t>(count)}), out);
+    xla::XlaOp init, combine;
+    switch (operation) {
+      case OX_REDUCE_MEAN:
+      case OX_REDUCE_SUM:
+        init = xla::Zero(builder, type);
+        combine = xla::Add(left, right);
+        break;
+      case OX_REDUCE_PROD:
+        init = xla::One(builder, type);
+        combine = xla::Mul(left, right);
+        break;
+      case OX_REDUCE_MIN:
+        init = xla::MaxValue(builder, type);
+        combine = xla::Min(left, right);
+        break;
+      case OX_REDUCE_MAX:
+        init = xla::MinValue(builder, type);
+        combine = xla::Max(left, right);
+        break;
+      case OX_REDUCE_ALL:
+        init = xla::One(builder, type);
+        combine = xla::And(left, right);
+        break;
+      case OX_REDUCE_ANY:
+        init = xla::Zero(builder, type);
+        combine = xla::Or(left, right);
+        break;
+      default:
+        return Invalid("Unknown reduction");
+    }
+    TRY(computation, reducer.Build(combine));
+    auto result = xla::Reduce(a.value, init, computation, {axes, static_cast<size_t>(count)});
+    if (operation == OX_REDUCE_MEAN) {
+      double elements = 1;
+      for (int i = 0; i < count; ++i) {
+        if (axes[i] < 0 || axes[i] >= shape.dimensions_size()) return Invalid("Invalid mean axis");
+        elements *= shape.dimensions(axes[i]);
+      }
+      result = xla::Div(result, xla::ScalarLike(result, elements));
+    }
+    return SaveOp(a.builder, result, out);
   });
 }
 int Convert(void* operand, int dtype, void** out) {
@@ -486,7 +573,7 @@ int Execute(void* executable, void* const* arguments, int count, void** outputs)
 const ox_api api = {
     sizeof(ox_api), Error, Destroy, ClientCreate, GpuCreate, ClientInfo, ClientDeviceCount,
     BufferCreate, BufferShape, BufferCopy, BuilderCreate, Parameter, Constant,
-    Binary, Unary, Select, Reshape, Transpose, Broadcast, ReduceSum, Convert, OpShape,
+    Binary, Unary, Select, Slice, Gather, Reshape, Transpose, Broadcast, Reduce, Convert, OpShape,
     ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute};
 }  // namespace
 

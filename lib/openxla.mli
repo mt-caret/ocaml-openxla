@@ -113,8 +113,13 @@ module Op : sig
   (** Elementwise arithmetic accepts equal shapes or a scalar operand. *)
 
   val dot : t -> t -> t
+  (** XLA Dot for vectors and matrices. *)
+
   val matmul : t -> t -> t
-  (** Both use XLA Dot for vectors and matrices. *)
+  (** Multiply the last two dimensions as matrices. Leading batch dimensions
+      align from the right and must match or have size one. A vector acts as a
+      row on the left or a column on the right, with that extra dimension
+      removed from the result. Two vectors give a scalar. *)
 
   val eq : t -> t -> t
   val ne : t -> t -> t
@@ -149,6 +154,17 @@ module Op : sig
   val sigmoid : t -> t
   val zeros_like : t -> t
   val ones_like : t -> t
+  val slice : ?strides:int array -> t -> starts:int array -> limits:int array -> t
+  (** Select a static half-open interval on each axis, taking every [stride]th
+      element starting at [start]. Each axis requires
+      [0 <= start <= limit <= size] and a positive stride (default one). *)
+
+  val index_select : t -> axis:int -> indices:t -> t
+  (** Gather slices in the order given by an [S32] or [S64] vector. Its length
+      replaces the selected dimension. Negative axes count from the end.
+      XLA clamps out-of-range indices to the nearest valid index. Selecting
+      from an empty axis requires an empty index vector. *)
+
   val reshape : t -> int array -> t
   val transpose : t -> int array -> t
   (** The array is a permutation of input axes. *)
@@ -156,10 +172,34 @@ module Op : sig
   val broadcast_in_dim : t -> dims:int array -> axes:int array -> t
   (** [axes.(i)] maps input axis [i] into the output dimensions. *)
 
+  (** {2 Reductions}
+
+      Axes must be distinct. Negative axes count from the end. An empty
+      list of axes leaves the input unchanged. Reduced dimensions are
+      removed unless [keep_dims] is true, in which case their size is one.
+      All reductions preserve the input element type. *)
+
   val reduce_sum : ?keep_dims:bool -> t -> axes:int array -> t
-  (** Sum over distinct axes. Negative indices count from the end.
-      Reduced dimensions are removed unless [keep_dims] is true, in which
-      case their size becomes one. Convert predicates before summing. *)
+  val reduce_prod : ?keep_dims:bool -> t -> axes:int array -> t
+  val reduce_min : ?keep_dims:bool -> t -> axes:int array -> t
+  val reduce_max : ?keep_dims:bool -> t -> axes:int array -> t
+  (** Numeric inputs only. On an empty dimension, sum returns zero, product
+      returns one, min returns the type's upper bound and max its lower bound. *)
+
+  val reduce_all : ?keep_dims:bool -> t -> axes:int array -> t
+  val reduce_any : ?keep_dims:bool -> t -> axes:int array -> t
+  (** Predicate inputs only. On an empty dimension, [reduce_all] returns
+      true and [reduce_any] returns false. *)
+
+  val reduce_mean : ?keep_dims:bool -> t -> axes:int array -> t
+  (** Floating-point mean. Accumulates [F16] and [BF16] in [F32].
+      The mean of an empty dimension is NaN. *)
+
+  val softmax : ?axis:int -> t -> t
+  val log_softmax : ?axis:int -> t -> t
+  (** Normalize floating-point inputs along [axis] (default [-1]) after
+      subtracting the maximum. Computations on [F16] and [BF16] use [F32]
+      internally. [log_softmax] computes log probabilities directly. *)
 
   val convert : t -> Element_type.t -> t
 end
