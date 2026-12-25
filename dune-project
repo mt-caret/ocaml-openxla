@@ -14,4 +14,5 @@
   oxcaml
   dune
   ppx_c_bindings
-  ppxlib))
+  ppxlib
+  (toplevel_expect_test :with-test)))

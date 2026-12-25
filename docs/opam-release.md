@@ -20,8 +20,9 @@ opam install --with-test openxla
 
 The [opam recipe](../openxla.opam.template) sets
 `OPENXLA_BINDINGS_ONLY=1` for the package build. The installer needs
-neither the OpenXLA submodule nor Bazel. The offline tests check shapes
-and missing-backend errors in native and bytecode modes. The standard
+neither the OpenXLA submodule nor Bazel. The offline tests check shapes,
+missing-backend errors and OxCaml's ownership rules. The test-only
+`toplevel_expect_test` dependency runs the `.mlt` cases. The standard
 [opam sandbox](https://opam.ocaml.org/doc/FAQ.html) can stay enabled.
 
 To run computations, build the adapter from the same checkout and set

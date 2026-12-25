@@ -359,7 +359,9 @@ let () =
     expect_error (fun () -> Backend.load "/different/backend.so");
     print_endline "Loader errors: passed")
   else if Array.length Sys.argv > 1 && Sys.argv.(1) = "--bytecode-smoke" then (
-    vector_add (Client.cpu ());
+    let client = Client.cpu () in
+    vector_add client;
+    Donation.run client;
     print_endline "Bytecode bindings: passed")
   else (
     let gpu = Array.length Sys.argv > 1 && Sys.argv.(1) = "--gpu" in
@@ -382,6 +384,7 @@ let () =
       "reductions and stable softmax", (fun () -> Reductions.run client);
       "immutable metadata and borrowed arguments", (fun () -> Metadata.run client);
       "buffer scopes, retain and release", (fun () -> Ownership.run client);
+      "buffer donation and copy protection", (fun () -> Donation.run client);
       "concurrent domains and release", (fun () -> Domains.run client);
       "broadcasts and arithmetic", (fun () -> broadcasts_and_unary client);
       "integer precision and scalars", (fun () -> integers_and_scalars client);

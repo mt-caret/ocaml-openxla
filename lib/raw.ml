@@ -7,6 +7,8 @@ type buffer_handle : value mod portable contended
    block. Give fresh slots a unique OCaml owner without changing their C
    representation. The PPX's boxed primitives return ordinary values. *)
 type buffer = { handle : buffer_handle @@ aliased } [@@unboxed]
+type argument = Borrow of buffer @@ aliased | Donate of buffer
+type alias = { parameter : int; output : int }
 type builder
 type op
 type computation : value mod portable contended
@@ -127,6 +129,14 @@ let buffer_reference_count (buffer @ local) =
   [%c.alloc ({|
     CAMLreturn(Val_long(api->buffer_reference_count(
         get_handle(%{buffer:buffer local_value}, OX_BUFFER))));
+  |} : int value)]
+
+let buffer_donated_parameter (buffer @ local) =
+  [%c.alloc ({|
+    int parameter;
+    check(api->buffer_donated_parameter(
+        get_handle(%{buffer:buffer local_value}, OX_BUFFER), &parameter));
+    CAMLreturn(Val_long(parameter));
   |} : int value)]
 
 let buffer_shape (buffer @ local) =
@@ -315,19 +325,31 @@ let op_shape operand =
     CAMLreturn(export_shape(&shape));
   |} : shape value)]
 
-let computation (roots @ local) tuple =
+let computation (roots @ local) tuple aliases =
   [%c.alloc ({|
     CAMLlocal1(result);
     mlsize_t count = Wosize_val(%{roots:op array local_value});
+    mlsize_t pairs = Wosize_val(%{aliases:alias array value});
     if (count < 1 || count > INT_MAX) caml_invalid_argument("Openxla: invalid root count");
+    if (pairs > count) caml_invalid_argument("Openxla: more aliases than outputs");
     result = allocate_handle(OX_COMPUTATION, 1024 * 1024);
     /* Validate before allocating C storage, so exceptions cannot leak it. */
     for (mlsize_t i = 0; i < count; ++i) (void)OP(Field(%{roots}, i));
     void **values = malloc(count * sizeof(void *));
-    if (!values) caml_raise_out_of_memory();
+    ox_alias *mapping = pairs ? malloc(pairs * sizeof(ox_alias)) : NULL;
+    if (!values || (pairs && !mapping)) {
+      free(values); free(mapping);
+      caml_raise_out_of_memory();
+    }
     for (mlsize_t i = 0; i < count; ++i) values[i] = OP(Field(%{roots}, i));
+    for (mlsize_t i = 0; i < pairs; ++i) {
+      value pair = Field(%{aliases}, i);
+      mapping[i].parameter = Long_val(Field(pair, 0));
+      mapping[i].output = Long_val(Field(pair, 1));
+    }
     int status = api->computation_build(values, count, Bool_val(%{tuple:bool value}),
-                                        &Handle(result)->pointer);
+                                        mapping, pairs, &Handle(result)->pointer);
+    free(mapping);
     free(values);
     check(status);
     CAMLreturn(result);
@@ -351,15 +373,14 @@ let compile client computation =
     CAMLreturn(result);
   |} : executable value)]
 
-let execute executable (arguments @ local) =
+let execute executable (arguments @ local) (mixed @ local) =
   [%c.alloc ({|
     CAMLlocal2(result, item);
     void *e = get_handle(%{executable:executable value}, OX_EXECUTABLE);
     int inputs, outputs;
     check(api->executable_counts(e, &inputs, &outputs));
-    if (Wosize_val(%{arguments:buffer iarray local_value}) != (mlsize_t)inputs)
-      caml_invalid_argument("Openxla: incorrect number of executable arguments");
-    for (int i = 0; i < inputs; ++i) (void)get_handle(Field(%{arguments}, i), OX_BUFFER);
+    read_arguments(%{arguments:buffer iarray local_value},
+                   %{mixed:argument list local_value}, inputs, NULL);
     result = caml_alloc(outputs, 0);
     for (int i = 0; i < outputs; ++i) Store_field(result, i, Val_unit);
     for (int i = 0; i < outputs; ++i) {
@@ -368,14 +389,14 @@ let execute executable (arguments @ local) =
       item = allocate_handle(OX_BUFFER, shape_bytes(&shape));
       Store_field(result, i, item);
     }
-    void **args = calloc(inputs ? inputs : 1, sizeof(void *));
+    ox_argument *args = calloc(inputs ? inputs : 1, sizeof(ox_argument));
     void **out = calloc(outputs, sizeof(void *));
     struct handle **owners = calloc(outputs, sizeof(struct handle *));
     if (!args || !out || !owners) {
       free(args); free(out); free(owners);
       caml_raise_out_of_memory();
     }
-    for (int i = 0; i < inputs; ++i) args[i] = get_handle(Field(%{arguments}, i), OX_BUFFER);
+    read_arguments(%{arguments}, %{mixed}, inputs, args);
     for (int i = 0; i < outputs; ++i) owners[i] = Handle(Field(result, i));
     char error[4096];
     caml_enter_blocking_section();

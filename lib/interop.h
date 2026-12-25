@@ -152,6 +152,28 @@ static void *get_handle(value v, int kind) {
     caml_invalid_argument("Openxla: invalid native handle");
   return Handle(v)->pointer;
 }
+/* Exactly one source is populated. Validate immutable arguments before
+   allocating, then copy only stable pointers and flags into the call. */
+static void read_arguments(value array, value mixed, int count, ox_argument *out) {
+  if (Is_block(mixed)) {
+    int i = 0;
+    for (; Is_block(mixed); mixed = Field(mixed, 1), ++i) {
+      if (i >= count) caml_invalid_argument("Openxla: too many executable arguments");
+      value argument = Field(mixed, 0);
+      void *buffer = get_handle(Field(argument, 0), OX_BUFFER);
+      /* Raw.argument has two block constructors, Borrow (0) and Donate (1). */
+      if (out) out[i] = (ox_argument){buffer, Tag_val(argument) == 1};
+    }
+    if (i != count) caml_invalid_argument("Openxla: too few executable arguments");
+  } else {
+    if (Wosize_val(array) != (mlsize_t)count)
+      caml_invalid_argument("Openxla: incorrect number of executable arguments");
+    for (int i = 0; i < count; ++i) {
+      void *buffer = get_handle(Field(array, i), OX_BUFFER);
+      if (out) out[i] = (ox_argument){buffer, 0};
+    }
+  }
+}
 static void check(int status) { if (status) raise_error(api->error()); }
 /* Preserve errors before reacquiring the runtime, which can run signal handlers.
    Native results are attached to stable C-heap owners before that point too:

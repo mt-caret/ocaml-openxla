@@ -7,14 +7,14 @@ root, create a local switch using the checked-in `openxla.opam.locked` and
 the same OxCaml repository snapshot as Fox.
 
 ```sh
-opam switch create . 5.4.0+ox --deps-only --locked \
+opam switch create . 5.4.0+ox --deps-only --locked --with-test \
   --repos ox-b55228f98b66=git+https://github.com/oxcaml/opam-repository.git#b55228f98b66180813286ab3b6719436efb29529,default
 eval "$(opam env)"
 ```
 
 The snapshot matters because the `oxcaml` metapackage uses the version name
 `latest`. In a compatible existing switch, run
-`opam install --deps-only --locked .`. To update the lock intentionally, run
+`opam install --deps-only --locked --with-test .`. To update the lock intentionally, run
 `dune build openxla.opam` followed by `opam lock ./openxla.opam`.
 
 ## Native build
@@ -50,7 +50,10 @@ fresh Bazel state and disables downloads. Bubblewrap blocks networking and
 hides the host's `/tmp` during compilation. Host utilities and the kernel
 remain inputs. Only use bundles you trust.
 
-`dune build @check-driver` runs the fast Python tests. `dune build @native`
+`dune runtest` includes [ownership and borrowing checks](../test/ownership.mlt)
+using `ocaml-expect` from the test-only dependency `toplevel_expect_test`.
+`dune build @check-driver` runs the Python tests for preparing Bazel inputs.
+`dune build @native`
 builds just the shared backend. Unchanged native inputs skip the build.
 The optional Bazel disk cache reuses compiled objects across rebuilds.
 Bazel uses up to 100 jobs as set in [build-flags.json](../native/build-flags.json),
@@ -186,6 +189,42 @@ pages in a pool, so process memory in `nvidia-smi` can stay high.
 `Buffer.reference_count` includes transient borrows and can change concurrently.
 Neither value should be used for synchronization or to infer exclusive ownership.
 
+## Buffer donation
+
+When an update replaces a tensor, XLA can reuse the old device allocation.
+Declare a possible alias with `Computation.build` or `Computation.tuple`.
+Each zero-based parameter and output can appear in one pair, with matching
+element type and dimensions. A single result has output index zero.
+
+```ocaml
+let compile_update client shape =
+  let b = Builder.create "update" in
+  let weights = Op.parameter b ~index:0 shape in
+  let delta = Op.parameter b ~index:1 shape in
+  let aliases = [ { Computation.parameter = 0; output = 0 } ] in
+  Executable.compile client (Computation.build ~aliases (Op.sub weights delta))
+
+let update executable (weights @ unique) (delta @ local) : Buffer.t @ unique =
+  match Executable.run_donating executable [Donate weights; Borrow delta] with
+  | [next] -> next
+  | _ -> failwith "Expected one output"
+```
+
+`Donate` transfers ownership when the call begins, including on errors.
+OxCaml rejects subsequent uses of that handle. `Borrow` preserves the
+input. To keep the right to release a borrowed owner explicitly, call
+`update executable weights (borrow_ delta)`.
+
+Ordinary runs always protect their inputs, even when aliases are declared.
+Donation also falls back to separate storage when another retained handle,
+an active operation or a repeated argument still uses the allocation.
+`Buffer.donated_parameter` reports which input PJRT consumed for an output.
+Physical reuse depends on the backend and computation.
+
+For temporary uploads, `Executable.run_map ~donate_inputs:true` offers
+buffers owned by the input callback's fresh scope for donation. It leaves
+buffers from an enclosing scope or the caller untouched.
+
 ## Binding design
 
 [The OCaml interface](../lib/openxla.mli) exposes opaque handles. The
@@ -195,9 +234,9 @@ from [the XLA C++ adapter](../native/openxla.cc).
 
 Buffers and executables retain their client. Each operation retains its
 builder. Use a fresh builder for each computation, and avoid concurrent
-access to a builder. Transfers copy data. Execution waits for results and
-preserves input buffers. Compilation, transfers and execution release the
-OCaml runtime lock. An active transfer or execution holds a native reference
+access to a builder. Transfers copy data. Execution waits for results.
+Compilation, transfers and execution release the OCaml runtime lock.
+An active transfer or execution holds a native reference
 to each borrowed buffer until it finishes. For independent release across
 domains, give each domain its own handle using `Buffer.retain`.
 

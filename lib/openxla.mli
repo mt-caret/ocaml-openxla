@@ -8,7 +8,7 @@
     cleanup. Unreleased handles have GC finalizers as a fallback.
 
     Compilation, transfers and execution release the OCaml runtime lock.
-    Execution waits for completion and never donates input buffers. *)
+    Execution waits for completion. Input donation is opt-in. *)
 
 exception Error of string
 (** An error reported by the native backend or its loader. Invalid OCaml
@@ -115,6 +115,10 @@ module Buffer : sig @@ portable
   val reference_count : t @ local -> int
   (** Snapshot of live owners, including temporary native borrows.
       For diagnostics only. *)
+
+  val donated_parameter : t @ local -> int option
+  (** The input index consumed by PJRT for this aliased output, if any.
+      Donation permits reuse but does not guarantee the same device address. *)
 
   type scope
   val with_scope : (scope @ local -> 'a) @ local once -> 'a
@@ -277,11 +281,17 @@ end
 
 module Computation : sig @@ portable
   type t : value mod portable contended
-  val build : Op.t -> t
-  val tuple : Op.t array -> t
+  type alias = { parameter : int; output : int }
+  (** A possible input/output alias. Indices start at zero. Each index can
+      appear once, and paired arrays must have identical types and dimensions.
+      [build] has one output at index zero. *)
+
+  val build : ?aliases:alias list -> Op.t -> t
+  val tuple : ?aliases:alias list -> Op.t array -> t
   (** Builds a computation with one or more array outputs. All roots must share
-      a builder. A successful build consumes that builder; create a new builder
-      for another computation. The resulting computation can be compiled again. *)
+      a builder. A successful build consumes that builder. The resulting
+      computation can be compiled again. Aliases default to the empty list
+      and require separate permission at execution time. *)
 
   val to_hlo_text : t -> string
   (** Unoptimized HLO for inspecting the computation before compilation. *)
@@ -303,16 +313,26 @@ module Executable : sig @@ portable
   (** Get independent owners in tuple order. Pattern match on the list to
       borrow, transfer or release the individual outputs. *)
 
+  type argument = Borrow of Buffer.t @@ aliased | Donate of Buffer.t
+
+  val run_donating : t -> argument list @ local unique -> Buffer.t list @ unique
+  (** [Donate b] consumes a unique handle, including if execution fails.
+      PJRT may reuse the storage for the paired output. Shared, repeated
+      and unpaired inputs are protected. [Borrow b] always preserves [b].
+      Pattern match on the returned list as for [run_owned]. *)
+
   val run_in : Buffer.scope @ local -> t -> Buffer.t iarray @ local ->
     Buffer.t iarray @ local
   (** Register every output with the scope. Use [Buffer.retain] to keep
       selected results. Inputs are borrowed for the duration of execution. *)
 
-  val run_map : t ->
+  val run_map : ?donate_inputs:bool -> t ->
     inputs:(Buffer.scope @ local -> Buffer.t iarray @ local) @ local once ->
     f:(int -> Buffer.t @ local -> 'a) @ local -> 'a iarray
   (** Release scoped inputs as soon as execution finishes. For each output in
       order, call [f] with its index and a borrowed buffer, then release it.
       An exception releases all remaining outputs. [Buffer.retain] can keep an
-      independent owner beyond the callback. *)
+      independent owner beyond the callback. With [~donate_inputs:true],
+      inputs owned by the fresh input scope may be donated after the
+      callback returns. Inputs supplied from outside that scope are borrowed. *)
 end

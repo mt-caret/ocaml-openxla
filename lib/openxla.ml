@@ -111,6 +111,9 @@ module Buffer = struct
   let retain (t @ local) : t @ unique = { Raw.handle = Raw.buffer_retain t }
   let release (t @ local unique) = Raw.buffer_release t
   let reference_count = Raw.buffer_reference_count
+  let donated_parameter (t @ local) =
+    let index = Raw.buffer_donated_parameter t in
+    if index < 0 then None else Some index
 
   let with_release (t @ local unique) (f : (t @ local -> 'a) @ local once) =
     match f (borrow_ t) with
@@ -388,11 +391,13 @@ end
 
 module Computation = struct
   type t = Raw.computation
+  type alias = Raw.alias = { parameter : int; output : int }
   let to_hlo_text = Raw.hlo_text
-  let build root = Raw.computation (stack_ [|root|]) false [@nontail]
-  let tuple roots =
+  let build ?(aliases = []) root =
+    Raw.computation (stack_ [|root|]) false (Array.of_list aliases) [@nontail]
+  let tuple ?(aliases = []) roots =
     if Array.length roots = 0 then invalid_arg "Openxla: empty output tuple";
-    Raw.computation roots true
+    Raw.computation roots true (Array.of_list aliases)
 end
 
 module Executable = struct
@@ -400,17 +405,37 @@ module Executable = struct
   let compile = Raw.compile
   (* Keep each handle rooted even if the caller mutates its argument array
      while execution releases the runtime lock. *)
-  let run_iarray = Raw.execute
+  let run_iarray executable (arguments @ local) =
+    Raw.execute executable arguments []
   let run executable arguments = run_iarray executable (Iarray.of_array arguments)
-  let run_owned executable (arguments @ local) : Buffer.t list @ unique =
+  let owned_results (outputs : Buffer.t array) : Buffer.t list @ unique =
     (* A fresh private result array owns each slot exactly once. Transfer
        those slots into a list that can be consumed by pattern matching. *)
-    let outputs = run_iarray executable arguments in
     let rec collect i (acc @ unique) : Buffer.t list @ unique =
       if i < 0 then acc
       else collect (i - 1) ({ Raw.handle = outputs.(i).handle } :: acc)
     in
     collect (Array.length outputs - 1) []
+
+  let run_owned executable (arguments @ local) : Buffer.t list @ unique =
+    owned_results (run_iarray executable arguments)
+
+  type argument = Raw.argument = Borrow of Buffer.t @@ aliased | Donate of Buffer.t
+
+  let rec release_donors (arguments @ local) =
+    match arguments with
+    | [] -> ()
+    | Borrow _ :: rest -> release_donors rest
+    | Donate b :: rest -> Raw.buffer_release b; release_donors rest
+
+  let run_donating executable (arguments @ local unique) : Buffer.t list @ unique =
+    (* Validation can raise before the adapter retires the donor slots.
+       The private release is idempotent and never touches a borrowed slot. *)
+    let outputs = Fun.protect
+      ~finally:(fun () -> release_donors arguments [@nontail])
+      (fun () -> Raw.execute executable [::] arguments [@nontail])
+    in
+    owned_results outputs
 
   let run_in (scope @ local) executable (arguments @ local) =
     let outputs = run_iarray executable arguments in
@@ -419,10 +444,26 @@ module Executable = struct
     done;
     Iarray.of_array outputs
 
-  let run_map executable ~inputs:(inputs @ local once) ~f:(f @ local) =
+  let run_map ?(donate_inputs = false) executable ~inputs:(inputs @ local once) ~f:(f @ local) =
     let outputs = Buffer.with_scope (fun scope ->
       let arguments = inputs scope in
-      run_iarray executable arguments [@nontail])
+      if not donate_inputs then run_iarray executable arguments [@nontail]
+      else (
+        (* The callback has finished. Only handles registered with this
+           specific scope are ours to give away, even for nested scopes. *)
+        let rec collect i owned (acc @ local) = exclave_
+          if i < 0 then acc
+          else
+            let b = Iarray.get arguments i in
+            (* Uploads in argument order are registered in reverse order. *)
+            match owned with
+            | x :: xs when x == b -> collect (i - 1) xs (Donate b :: acc)
+            | _ ->
+              let arg = if List.memq b scope.owned then Donate b else Borrow b in
+              collect (i - 1) owned (arg :: acc)
+        in
+        let mixed = collect (Iarray.length arguments - 1) scope.owned [] in
+        Raw.execute executable [::] mixed [@nontail]))
     in
     (* Only the callback borrows these fresh handles. On failure release the
        current output and all outputs that have not yet been visited. *)

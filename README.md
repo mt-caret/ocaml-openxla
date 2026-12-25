@@ -58,6 +58,11 @@ buffers when the callback returns or raises. For explicit ownership,
 borrow it before release and never use it afterwards. See the
 [complete example](examples/vector_add.ml) and [buffer lifetime guide](docs/building.md#buffer-lifetimes).
 
+For updates that can reuse an input allocation, pair that input with an
+output at build time and pass `Donate` at execution time. The
+[donation example](docs/building.md#buffer-donation) shows how to keep
+other inputs available.
+
 ## License
 
 MIT. This project grew out of a source-build experiment in

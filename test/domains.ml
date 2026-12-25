@@ -14,7 +14,8 @@ let check (buffer @ local) x =
 let run client =
   let builder = Builder.create "shared_executable" in
   let param index = Op.parameter builder ~index (Shape.create F32 [|2|]) in
-  let computation = Computation.build (Op.add (param 0) (param 1)) in
+  let computation = Computation.build ~aliases:[{ parameter = 0; output = 0 }]
+      (Op.add (param 0) (param 1)) in
   let executable = Executable.compile client computation in
   let shared = input client 3. in
   let worker_handle = Buffer.retain (borrow_ shared) in
@@ -22,13 +23,16 @@ let run client =
     assert (String.length (Computation.to_hlo_text computation) > 0);
     for i = 0 to 15 do
       let x = float_of_int (i + 32 * side) in
-      (* Each domain releases independent owners of the shared storage. *)
-      Buffer.with_release (Buffer.retain handle) (fun b ->
-        Buffer.with_release (input client x) (fun arg ->
-          let outputs = Executable.run_owned executable (stack_ [:b; arg:]) in
-          match outputs with
-          | [result] -> Buffer.with_release result (fun y -> check y (3. +. x) [@nontail])
-          | _ -> failwith "Expected one output") [@nontail])
+      (* Concurrent attempts to donate independently retained handles must
+         preserve the original input for both domains. *)
+      Buffer.with_release (input client x) (fun arg ->
+        let outputs = Executable.run_donating executable
+            [Donate (Buffer.retain handle); Borrow arg] in
+        match outputs with
+        | [result] -> Buffer.with_release result (fun y ->
+            assert (Buffer.donated_parameter y = None);
+            check y (3. +. x) [@nontail])
+        | _ -> failwith "Expected one output")
     done
   in
   (* This standalone test needs exactly one other domain. *)

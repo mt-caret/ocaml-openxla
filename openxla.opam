@@ -12,6 +12,7 @@ depends: [
   "dune" {>= "3.17"}
   "ppx_c_bindings"
   "ppxlib"
+  "toplevel_expect_test" {with-test}
   "odoc" {with-doc}
 ]
 build: [

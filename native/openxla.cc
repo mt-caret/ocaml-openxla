@@ -1,5 +1,6 @@
 #include "openxla.h"
 
+#include <atomic>
 #include <cstring>
 #include <cstdio>
 #include <exception>
@@ -36,14 +37,18 @@ struct Builder {
 using BuilderRef = std::shared_ptr<Builder>;
 struct Op { BuilderRef builder; xla::XlaOp value; };
 struct Computation {
-  explicit Computation(xla::XlaComputation c) : value(std::move(c)) {}
+  Computation(xla::XlaComputation c, std::vector<ox_alias> a)
+      : value(std::move(c)), aliases(std::move(a)) {}
   xla::XlaComputation value;
+  const std::vector<ox_alias> aliases;
   std::mutex mutex;
   std::string hlo;
 };
 struct Storage {
+  std::atomic<int64_t> references{1};
   Client client;
   std::unique_ptr<xla::PjRtBuffer> value;
+  int donated_parameter = -1;
   Storage(Client c, std::unique_ptr<xla::PjRtBuffer> buffer)
       : client(std::move(c)), value(std::move(buffer)) {
     // PJRT's C API client initializes its shape cache lazily. Populate it
@@ -51,14 +56,25 @@ struct Storage {
     (void)value->on_device_shape();
   }
 };
-// Each OCaml custom block owns one stable Buffer slot until finalization.
-// Release clears just this slot. An in-flight transfer or execution holds
-// its own reference even while another domain releases the caller's slot.
-using Buffer = std::shared_ptr<Storage>;
+// One reference per populated slot or in-flight use. New references can only
+// come from a live slot under its lock. Once the donor slots have been cleared,
+// an execution holding the last reference has exclusive access to the storage.
+struct DropReference {
+  void operator()(Storage* storage) const {
+    if (--storage->references == 0) delete storage;
+  }
+};
+using Buffer = std::unique_ptr<Storage, DropReference>;
+struct BufferSlot {
+  explicit BufferSlot(Buffer b) : buffer(std::move(b)) {}
+  std::mutex mutex;
+  Buffer buffer;
+};
 struct Executable {
   Client client;
   std::unique_ptr<xla::PjRtLoadedExecutable> value;
   xla::ProgramShape shape;
+  std::vector<ox_alias> aliases;
 };
 
 template <typename F> int Guard(F f) {
@@ -157,7 +173,7 @@ void Destroy(int kind, void* handle) {
     case OX_BUILDER: delete static_cast<BuilderRef*>(handle); break;
     case OX_OP: delete static_cast<Op*>(handle); break;
     case OX_COMPUTATION: delete static_cast<Computation*>(handle); break;
-    case OX_BUFFER: delete static_cast<Buffer*>(handle); break;
+    case OX_BUFFER: delete static_cast<BufferSlot*>(handle); break;
     case OX_EXECUTABLE: delete static_cast<Executable*>(handle); break;
   }
 }
@@ -227,23 +243,36 @@ int ClientBytesInUse(void* client, int64_t* out) {
   });
 }
 absl::StatusOr<Buffer> Borrow(void* handle) {
-  Buffer buffer = std::atomic_load(static_cast<Buffer*>(handle));
-  if (!buffer) return Invalid("Buffer has been released");
-  return buffer;
+  auto* slot = static_cast<BufferSlot*>(handle);
+  std::lock_guard<std::mutex> lock(slot->mutex);
+  if (!slot->buffer) return Invalid("Buffer has been released");
+  ++slot->buffer->references;
+  return Buffer(slot->buffer.get());
 }
 int BufferRetain(void* handle, void** out) {
   return Guard([&]() -> absl::Status {
     TRY(buffer, Borrow(handle));
-    *out = new Buffer(std::move(buffer));
+    *out = new BufferSlot(std::move(buffer));
     return absl::OkStatus();
   });
 }
 void BufferRelease(void* handle) {
-  std::atomic_store(static_cast<Buffer*>(handle), Buffer{});
+  auto* slot = static_cast<BufferSlot*>(handle);
+  Buffer dropped;
+  std::lock_guard<std::mutex> lock(slot->mutex);
+  dropped.swap(slot->buffer);
 }
 int64_t BufferReferenceCount(void* handle) {
-  Buffer buffer = std::atomic_load(static_cast<Buffer*>(handle));
-  return buffer ? buffer.use_count() - 1 : 0;
+  auto* slot = static_cast<BufferSlot*>(handle);
+  std::lock_guard<std::mutex> lock(slot->mutex);
+  return slot->buffer ? slot->buffer->references.load() : 0;
+}
+int BufferDonatedParameter(void* handle, int* parameter) {
+  return Guard([&]() -> absl::Status {
+    TRY(buffer, Borrow(handle));
+    *parameter = buffer->donated_parameter;
+    return absl::OkStatus();
+  });
 }
 int BufferCreate(void* client, const ox_shape* s, const void* data, size_t bytes, void** out) {
   return Guard([&]() -> absl::Status {
@@ -256,7 +285,7 @@ int BufferCreate(void* client, const ox_shape* s, const void* data, size_t bytes
     TRY(buffer, c->BufferFromHostBuffer(data, shape.element_type(), shape.dimensions(),
         std::nullopt, xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
         nullptr, memory, nullptr));
-    *out = new Buffer(std::make_shared<Storage>(c, std::move(buffer)));
+    *out = new BufferSlot(Buffer(new Storage(c, std::move(buffer))));
     return absl::OkStatus();
   });
 }
@@ -516,7 +545,8 @@ int OpShape(void* operand, ox_shape* out) {
     return ExportShape(shape, out);
   });
 }
-int ComputationBuild(void* const* roots, int count, int tuple, void** out) {
+int ComputationBuild(void* const* roots, int count, int tuple,
+                     const ox_alias* aliases, int alias_count, void** out) {
   return Guard([&]() -> absl::Status {
     if (count < 1 || (!tuple && count != 1)) return Invalid("A computation needs at least one root");
     const auto& b = static_cast<Op*>(roots[0])->builder;
@@ -530,9 +560,32 @@ int ComputationBuild(void* const* roots, int count, int tuple, void** out) {
       values.push_back(op.value);
     }
     auto root = tuple ? xla::Tuple(&b->value, values) : values[0];
+    std::vector<ox_alias> checked;
+    if (alias_count) {
+      TRY(shape, b->value.GetProgramShape(root));
+      std::vector<bool> used_parameters(shape.parameters_size()), used_outputs(count);
+      for (int i = 0; i < alias_count; ++i) {
+        const auto [p, o] = aliases[i];
+        if (p < 0 || p >= shape.parameters_size() || o < 0 || o >= count)
+          return Invalid("Alias parameter or output index out of range");
+        if (used_parameters[p] || used_outputs[o])
+          return Invalid("A parameter or output cannot have multiple aliases");
+        const auto& result = tuple ? shape.result().tuple_shapes(o) : shape.result();
+        if (!xla::ShapeUtil::Compatible(shape.parameters(p), result))
+          return Invalid("Alias parameter and output must have the same type and dimensions");
+        used_parameters[p] = used_outputs[o] = true;
+        checked.push_back(aliases[i]);
+      }
+      // Validate every pair before changing the builder. The default is
+      // may-alias, so PJRT can protect a borrowed input by copying it.
+      for (const auto& [p, o] : checked) {
+        if (tuple) b->value.SetUpAlias({o}, p, {});
+        else b->value.SetUpAlias({}, p, {});
+      }
+    }
     TRY(computation, b->value.Build(root));
     b->built = true;
-    *out = new Computation(std::move(computation));
+    *out = new Computation(std::move(computation), std::move(checked));
     return absl::OkStatus();
   });
 }
@@ -553,11 +606,11 @@ int HloText(void* computation, const char** out) {
 int Compile(void* client, void* computation, void** out) {
   return Guard([&]() -> absl::Status {
     const auto& c = *static_cast<Client*>(client);
-    const auto& computation_value = static_cast<Computation*>(computation)->value;
-    TRY(shape, computation_value.GetProgramShape());
-    TRY(executable, c->CompileAndLoad(computation_value, xla::CompileOptions()));
+    const auto* program = static_cast<Computation*>(computation);
+    TRY(shape, program->value.GetProgramShape());
+    TRY(executable, c->CompileAndLoad(program->value, xla::CompileOptions()));
     if (executable->addressable_devices().size() != 1) return Invalid("Only single-device execution is supported");
-    *out = new Executable{c, std::move(executable), std::move(shape)};
+    *out = new Executable{c, std::move(executable), std::move(shape), program->aliases};
     return absl::OkStatus();
   });
 }
@@ -577,7 +630,7 @@ int ExecutableOutputShape(void* executable, int index, ox_shape* out) {
     return ExportShape(result.IsTuple() ? result.tuple_shapes(index) : result, out);
   });
 }
-int Execute(void* executable, void* const* arguments, int count, void** outputs) {
+int Execute(void* executable, const ox_argument* arguments, int count, void** outputs) {
   return Guard([&]() -> absl::Status {
     auto* e = static_cast<Executable*>(executable);
     if (count != e->shape.parameters_size()) return Invalid("Incorrect number of executable arguments");
@@ -587,7 +640,7 @@ int Execute(void* executable, void* const* arguments, int count, void** outputs)
     xla::ExecuteOptions options;
     options.strict_shape_checking = true;
     for (int i = 0; i < count; ++i) {
-      TRY(buffer, Borrow(arguments[i]));
+      TRY(buffer, Borrow(arguments[i].buffer));
       if (buffer->client != e->client) return Invalid("Buffer belongs to a different client");
       if (!xla::ShapeUtil::Compatible(buffer->value->on_device_shape(), e->shape.parameters(i)))
         return Invalid("Argument element type or dimensions do not match the computation");
@@ -597,14 +650,29 @@ int Execute(void* executable, void* const* arguments, int count, void** outputs)
       borrowed.push_back(std::move(buffer));
       options.non_donatable_input_indices.insert(i);
     }
+    // Keep a reference for every position, including repeated inputs. Retire
+    // the caller's slots before testing exclusivity. A retained handle, a
+    // duplicate argument or a concurrent read then prevents donation.
+    for (int i = 0; i < count; ++i) {
+      if (arguments[i].donate) BufferRelease(arguments[i].buffer);
+    }
+    for (const auto& alias : e->aliases) {
+      int p = alias.parameter;
+      if (arguments[p].donate && borrowed[p]->references.load() == 1)
+        options.non_donatable_input_indices.erase(p);
+    }
     TRY(results, e->value->Execute(inputs, options));
     if (results.size() != 1 || results[0].size() != static_cast<size_t>(OutputCount(e)))
       return absl::InternalError("Unexpected number of execution results");
-    std::vector<std::unique_ptr<Buffer>> owned;
+    std::vector<std::unique_ptr<BufferSlot>> owned;
     for (auto& result : results[0]) {
       CHECK_STATUS(result->GetReadyFuture().Await());
-      owned.push_back(std::make_unique<Buffer>(
-          std::make_shared<Storage>(e->client, std::move(result))));
+      owned.push_back(std::make_unique<BufferSlot>(
+          Buffer(new Storage(e->client, std::move(result)))));
+    }
+    for (const auto& [p, o] : e->aliases) {
+      if (!options.non_donatable_input_indices.contains(p) && inputs[0][p]->IsDeleted())
+        owned[o]->buffer->donated_parameter = p;
     }
     for (size_t i = 0; i < owned.size(); ++i) outputs[i] = owned[i].release();
     return absl::OkStatus();
@@ -614,7 +682,7 @@ int Execute(void* executable, void* const* arguments, int count, void** outputs)
 const ox_api api = {
     sizeof(ox_api), Error, Destroy, ClientCreate, GpuCreate, ClientInfo, ClientDeviceCount,
     ClientBytesInUse, BufferCreate, BufferRetain, BufferRelease, BufferReferenceCount,
-    BufferShape, BufferCopy, BuilderCreate, Parameter, Constant,
+    BufferDonatedParameter, BufferShape, BufferCopy, BuilderCreate, Parameter, Constant,
     Binary, Unary, Select, Slice, Gather, Reshape, Transpose, Broadcast, Reduce, Convert, OpShape,
     ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute};
 }  // namespace

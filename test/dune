@@ -1,6 +1,6 @@
 (executable
  (name bindings)
- (modules bindings batched indexing reductions metadata domains ownership)
+ (modules bindings batched indexing reductions metadata domains ownership donation)
  (modes byte exe)
  (libraries openxla bigarray threads))
 
@@ -29,10 +29,17 @@
  (deps test_prepare.py ../tools/prepare.py ../tools/common.py)
  (action (run python3 test_prepare.py)))
 
+; Give the toplevel the public interface from this build.
 (rule
- (alias check-driver)
- (deps test_modes.py ../lib/openxla.mli)
- (action (run python3 test_modes.py %{ocamlc} ../lib/openxla.mli)))
+ (action (copy %{lib:openxla:openxla.cmi} openxla.cmi)))
+
+(rule
+ (alias runtest)
+ (deps ownership.mlt openxla.cmi ../lib/openxla.cma ../lib/dllopenxla_stubs.so)
+ (action
+  (progn
+   (run %{bin:ocaml-expect} -diff-cmd - ownership.mlt)
+   (diff? ownership.mlt ownership.mlt.corrected))))
 
 (alias
  (name runtest)

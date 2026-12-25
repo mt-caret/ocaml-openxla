@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* Private, versioned C boundary. C++ objects never cross into OCaml. */
-#define OX_ABI_VERSION 4
+#define OX_ABI_VERSION 5
 #define OX_MAX_RANK 16
 enum ox_kind { OX_CLIENT, OX_BUILDER, OX_OP, OX_COMPUTATION, OX_BUFFER, OX_EXECUTABLE };
 enum ox_reduction {
@@ -42,6 +42,9 @@ typedef struct {
   int64_t dims[OX_MAX_RANK];
 } ox_shape;
 
+typedef struct { int64_t parameter, output; } ox_alias;
+typedef struct { void *buffer; int donate; } ox_argument;
+
 /* Fallible calls return 0 on success, otherwise error() describes the failure.
    Error strings belong to the calling thread and last until its next call. */
 typedef struct {
@@ -59,6 +62,7 @@ typedef struct {
   int (*buffer_retain)(void *buffer, void **out);
   void (*buffer_release)(void *buffer);
   int64_t (*buffer_reference_count)(void *buffer);
+  int (*buffer_donated_parameter)(void *buffer, int *parameter);
   int (*buffer_shape)(void *buffer, ox_shape *out);
   int (*buffer_copy)(void *buffer, void *data, size_t bytes);
   int (*builder_create)(const char *name, void **out);
@@ -79,12 +83,13 @@ typedef struct {
   int (*reduce)(int operation, void *operand, int count, const int64_t *axes, void **out);
   int (*convert)(void *operand, int dtype, void **out);
   int (*op_shape)(void *operand, ox_shape *out);
-  int (*computation_build)(void *const *roots, int count, int tuple, void **out);
+  int (*computation_build)(void *const *roots, int count, int tuple,
+                           const ox_alias *aliases, int alias_count, void **out);
   int (*hlo_text)(void *computation, const char **out);
   int (*compile)(void *client, void *computation, void **out);
   int (*executable_counts)(void *executable, int *inputs, int *outputs);
   int (*executable_output_shape)(void *executable, int index, ox_shape *out);
-  int (*execute)(void *executable, void *const *arguments, int count, void **outputs);
+  int (*execute)(void *executable, const ox_argument *arguments, int count, void **outputs);
 } ox_api;
 
 #ifdef __cplusplus
