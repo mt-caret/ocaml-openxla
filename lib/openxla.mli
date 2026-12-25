@@ -1,11 +1,11 @@
 (** Build and execute OpenXLA computations on one CPU or NVIDIA GPU.
 
-    Host arrays use C layout and static shapes of rank at most 16. Native
-    resources are managed by the GC. Operations retain their builder, and buffers and
+    Host arrays use C layout and static shapes of rank at most 16.
+    Operations retain their builder, and buffers and
     executables retain their client. Builders must not be used concurrently.
 
-    Buffer sizes contribute to the GC's external-memory accounting, but
-    finalization is not immediate when a value goes out of scope.
+    Use [Buffer.with_scope] or [Buffer.release] for deterministic buffer
+    cleanup. Unreleased handles have GC finalizers as a fallback.
 
     Compilation, transfers and execution release the OCaml runtime lock.
     Execution waits for completion and never donates input buffers. *)
@@ -27,27 +27,39 @@ module Element_type : sig
   val of_kind : ('a, 'b) Bigarray.kind -> t
   (** [Bigarray.char] represents [Pred] with bytes 0 and 1. Signed and
       unsigned 8- and 16-bit kinds map to their corresponding integers.
-      [Bigarray.float16] supports [F16] on OCaml 5.2 and later.
+      [Bigarray.float16] represents [F16].
       Use the explicit bit-pattern functions for [BF16].
       Raises [Invalid_argument] for unsupported Bigarray kinds. *)
 
   val to_string : t -> string
 end
 
-module Shape : sig
-  type t
+module Shape : sig @@ portable
+  type t : value mod portable contended
   val create : Element_type.t -> int array -> t
-  val element_type : t -> Element_type.t
+  (** Copies the dimensions. *)
+
+  val create_iarray : Element_type.t -> int iarray -> t
+  (** Retains the immutable dimensions without copying. *)
+
+  val element_type : t -> Element_type.t [@@zero_alloc]
   val dims : t -> int array
   (** Returns a copy. Scalars have dimensions [[||]]. *)
 
-  val rank : t -> int
-  val num_elements : t -> int
+  val dims_iarray : t -> int iarray [@@zero_alloc]
+  (** Returns the immutable dimensions without copying. *)
+
+  val dim : t -> int -> int [@@zero_alloc]
+  (** [dim shape i] returns the size of axis [i] (zero-based).
+      Raises [Invalid_argument] if [i] is outside the shape. *)
+
+  val rank : t -> int [@@zero_alloc]
+  val num_elements : t -> int [@@zero_alloc]
   val to_string : t -> string
 end
 
-module Client : sig
-  type t
+module Client : sig @@ portable
+  type t : value mod portable contended
   val cpu : unit -> t
   val gpu : ?plugin:string -> ?device:int -> ?memory_fraction:float ->
     ?preallocate:bool -> unit -> t
@@ -62,24 +74,54 @@ module Client : sig
   val device_kind : t -> string
   val device_count : t -> int
   (** Number of addressable devices. The current API uses the first device. *)
+
+  val bytes_in_use : t -> int64 option
+  (** Device allocator bytes currently in use, if the backend reports them.
+      This includes allocations outside the bindings and excludes idle pool space. *)
 end
 
-module Buffer : sig
-  type t
-  val of_bigarray : Client.t -> ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t -> t
+module Buffer : sig @@ portable
+  type t : value mod portable contended
+  val of_bigarray : Client.t -> ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t @ local -> t
   (** Copies host data; the host array can be mutated after this call returns. *)
 
-  val to_bigarray : t -> kind:('a, 'b) Bigarray.kind ->
+  val to_bigarray : t @ local -> kind:('a, 'b) Bigarray.kind ->
     ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t
   (** Returns a fresh C-layout array. The kind must match the buffer's type. *)
 
   val of_bf16_bits : Client.t ->
-    (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t -> t
-  val to_bf16_bits : t ->
+    (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t @ local -> t
+  val to_bf16_bits : t @ local ->
     (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t
   (** Copy raw bfloat16 bit patterns without a numeric conversion. *)
 
-  val shape : t -> Shape.t
+  val shape : t @ local -> Shape.t
+
+  val retain : t @ local -> t
+  (** Acquire an independent owner of the same device buffer without copying
+      tensor data. Use this to keep a result beyond the end of a scope. *)
+
+  val release : t @ local -> unit
+  (** Drop this handle's ownership immediately. Idempotent. All OCaml aliases
+      of this handle become invalid. Other owners and active native operations
+      keep the storage alive. Access after release raises [Error]. *)
+
+  val reference_count : t @ local -> int
+  (** Snapshot of live owners, including temporary native borrows. Returns
+      zero for a released handle. For diagnostics only. *)
+
+  type scope
+  val with_scope : (scope @ local -> 'a) @ local once -> 'a
+  (** Release all handles registered with this scope on return or exception.
+      Only the [_in] functions register handles. Scopes can be nested.
+      The callback cannot return a borrowed handle directly. *)
+
+  val of_bigarray_in : scope @ local -> Client.t ->
+    ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t @ local -> t @ local
+  val of_bf16_bits_in : scope @ local -> Client.t ->
+    (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t @ local -> t @ local
+  val retain_in : scope @ local -> t @ local -> t @ local
+  (** Retain an independent owner until the given scope ends. *)
 end
 
 module Builder : sig
@@ -92,16 +134,16 @@ module Op : sig
   val parameter : Builder.t -> index:int -> ?name:string -> Shape.t -> t
   (** Parameter indices must be contiguous starting at zero. *)
 
-  val constant : Builder.t -> ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t -> t
+  val constant : Builder.t -> ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t @ local -> t
   (** Copies the array into the computation. *)
 
   val constant_bf16_bits : Builder.t ->
-    (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t -> t
+    (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t @ local -> t
   val scalar_pred : Builder.t -> bool -> t
-  val scalar_f32 : Builder.t -> float -> t
-  val scalar_f64 : Builder.t -> float -> t
-  val scalar_s32 : Builder.t -> int32 -> t
-  val scalar_s64 : Builder.t -> int64 -> t
+  val scalar_f32 : Builder.t -> float @ local -> t
+  val scalar_f64 : Builder.t -> float @ local -> t
+  val scalar_s32 : Builder.t -> int32 @ local -> t
+  val scalar_s64 : Builder.t -> int64 @ local -> t
   val shape : t -> Shape.t
   val add : t -> t -> t
   val sub : t -> t -> t
@@ -202,10 +244,29 @@ module Op : sig
       internally. [log_softmax] computes log probabilities directly. *)
 
   val convert : t -> Element_type.t -> t
+
+  (** {2 Immutable dimensions and axes}
+
+      These operations accept immutable arrays, including stack-allocated
+      arguments. Their semantics match the corresponding array operations.
+      No reference to the supplied dimensions or axes is retained. *)
+
+  val slice_iarray : ?strides:int iarray @ local -> t ->
+    starts:int iarray @ local -> limits:int iarray @ local -> t
+  val reshape_iarray : t -> int iarray @ local -> t
+  val transpose_iarray : t -> int iarray @ local -> t
+  val broadcast_in_dim_iarray : t -> dims:int iarray @ local -> axes:int iarray @ local -> t
+  val reduce_sum_iarray : ?keep_dims:bool -> t -> axes:int iarray @ local -> t
+  val reduce_prod_iarray : ?keep_dims:bool -> t -> axes:int iarray @ local -> t
+  val reduce_min_iarray : ?keep_dims:bool -> t -> axes:int iarray @ local -> t
+  val reduce_max_iarray : ?keep_dims:bool -> t -> axes:int iarray @ local -> t
+  val reduce_all_iarray : ?keep_dims:bool -> t -> axes:int iarray @ local -> t
+  val reduce_any_iarray : ?keep_dims:bool -> t -> axes:int iarray @ local -> t
+  val reduce_mean_iarray : ?keep_dims:bool -> t -> axes:int iarray @ local -> t
 end
 
-module Computation : sig
-  type t
+module Computation : sig @@ portable
+  type t : value mod portable contended
   val build : Op.t -> t
   val tuple : Op.t array -> t
   (** Builds a computation with one or more array outputs. All roots must share
@@ -216,11 +277,19 @@ module Computation : sig
   (** Unoptimized HLO for inspecting the computation before compilation. *)
 end
 
-module Executable : sig
-  type t
+module Executable : sig @@ portable
+  type t : value mod portable contended
   val compile : Client.t -> Computation.t -> t
   val run : t -> Buffer.t array -> Buffer.t array
   (** Arguments are in parameter-index order and must belong to the compiling
       client. Results are in tuple order, or a singleton for [Computation.build].
       Executables and input buffers can be reused across runs. *)
+
+  val run_iarray : t -> Buffer.t iarray @ local -> Buffer.t array
+  (** As [run], without copying the input array. Accepts stack-allocated arguments. *)
+
+  val run_in : Buffer.scope @ local -> t -> Buffer.t iarray @ local ->
+    Buffer.t iarray @ local
+  (** Register every output with the scope. Use [Buffer.retain] to keep
+      selected results. Inputs are borrowed for the duration of execution. *)
 end

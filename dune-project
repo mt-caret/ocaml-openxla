@@ -10,7 +10,7 @@
  (name openxla)
  (synopsis "OCaml bindings to OpenXLA for CPU and CUDA")
  (depends
-  (ocaml (>= 5.2))
+  (ocaml (>= 5.4))
   oxcaml
   dune
   ppx_c_bindings

@@ -123,6 +123,32 @@ After an ABI change, rebuild both and restart any processes that loaded the
 old library. The loader rejects an incompatible adapter before running a
 computation. See the [opam release plan](opam-release.md) for packaging.
 
+## Buffer lifetimes
+
+Use `Buffer.with_scope` inside the loop that processes each batch. Pass its
+scope to `Buffer.of_bigarray_in` and `Executable.run_in` to register inputs
+and all outputs for cleanup. The scope drops its references on normal return
+and exceptions. OxCaml's locality checks prevent borrowed handles, including
+individual elements of the immutable output array, from escaping the callback.
+Scopes are explicit, so independent jobs can nest or overlap.
+
+- Use `Buffer.release b` after the last use to release a large temporary
+  early. A second release is harmless. A plain OCaml alias shares the same
+  handle, so reading through it after release raises `Openxla.Error`.
+- Use `Buffer.retain b` to obtain an independent handle without copying data.
+  You can return it from the callback. Use `Buffer.retain_in scope b` to
+  register another owner in a particular scope.
+- `Buffer.of_bigarray`, `Executable.run` and `Executable.run_iarray` return
+  independently owned handles even inside a scope. Release them explicitly
+  for predictable cleanup. Finalizers cover owners that are left to the GC.
+
+The last owner or in-flight operation to drop its reference destroys the
+PJRT buffer. Device work can delay physical reuse. CUDA may reserve freed
+pages in a pool, so process memory in `nvidia-smi` can stay high.
+`Client.bytes_in_use` reports live device allocator bytes where supported.
+`Buffer.reference_count` includes transient borrows and can change concurrently.
+Neither value should be used for synchronization or to infer exclusive ownership.
+
 ## Binding design
 
 [The OCaml interface](../lib/openxla.mli) exposes opaque handles. The
@@ -134,5 +160,11 @@ Buffers and executables retain their client. Each operation retains its
 builder. Use a fresh builder for each computation, and avoid concurrent
 access to a builder. Transfers copy data. Execution waits for results and
 preserves input buffers. Compilation, transfers and execution release the
-OCaml runtime lock. Buffer sizes count toward GC pressure, though collection
-can lag behind the last use.
+OCaml runtime lock. An active transfer or execution holds a native reference
+to each borrowed buffer until it finishes. Releasing a handle from another
+domain before the borrow begins causes the call to fail safely.
+
+Shapes store immutable dimensions. The `_iarray` operations can borrow
+stack-allocated axes. The array APIs still snapshot mutable caller data.
+In particular, use `Executable.run_iarray` to avoid copying an input array
+while keeping its elements rooted across the blocking call.

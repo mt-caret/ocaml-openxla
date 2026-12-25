@@ -1,7 +1,7 @@
 open Bigarray
 
 exception Error of string
-let () = Callback.register_exception "ocaml_openxla.error" (Error "")
+let () = Callback.Safe.register_exception "ocaml_openxla.error" (Error "")
 
 module Backend = struct let load = Raw.load end
 
@@ -26,29 +26,49 @@ module Element_type = struct
   let of_kind kind = of_int (Raw.element_type kind)
 end
 
-let check_dims dims =
-  if Array.length dims > 16 then invalid_arg "Openxla: maximum rank is 16";
-  Array.iter (fun n -> if n < 0 then invalid_arg "Openxla: negative dimension") dims;
-  if Array.exists ((=) 0) dims then 0
-  else Array.fold_left (fun size n ->
-    if n <> 0 && size > max_int / n then invalid_arg "Openxla: tensor dimensions overflow";
-    size * n) 1 dims
+let[@zero_alloc] check_rank rank =
+  if rank > 16 then invalid_arg "Openxla: maximum rank is 16"
+
+let snapshot dims =
+  check_rank (Array.length dims);
+  Iarray.of_array dims
+
+let[@zero_alloc] check_dims element_type (dims @ local) =
+  let rank = Iarray.length dims in
+  check_rank rank;
+  (* An empty tensor has size zero even if a prefix of the product overflows. *)
+  let empty = ref false in
+  for i = 0 to rank - 1 do
+    let n = Iarray.get dims i in
+    if n < 0 then invalid_arg "Openxla: negative dimension";
+    if n = 0 then empty := true
+  done;
+  if !empty then 0 else (
+    let elements = ref 1 in
+    for i = 0 to rank - 1 do
+      let n = Iarray.get dims i in
+      if !elements > max_int / n then invalid_arg "Openxla: tensor dimensions overflow";
+      elements := !elements * n
+    done;
+    if !elements > max_int / Element_type.width element_type then
+      invalid_arg "Openxla: tensor byte size overflows";
+    !elements)
 
 module Shape = struct
-  type t = { element_type : Element_type.t; dims : int array }
-  let create element_type dims =
-    let elements = check_dims dims in
-    let bytes = Element_type.width element_type in
-    if elements > max_int / bytes then invalid_arg "Openxla: tensor byte size overflows";
-    { element_type; dims = Array.copy dims }
+  type t = { element_type : Element_type.t; dims : int iarray; elements : int }
+  let create_iarray element_type dims =
+    { element_type; dims; elements = check_dims element_type dims }
+  let create element_type dims = create_iarray element_type (snapshot dims)
   let element_type t = t.element_type
-  let dims t = Array.copy t.dims
-  let rank t = Array.length t.dims
-  let num_elements t = check_dims t.dims
+  let dims t = Iarray.to_array t.dims
+  let dims_iarray t = t.dims
+  let dim t axis = Iarray.get t.dims axis
+  let rank t = Iarray.length t.dims
+  let num_elements t = t.elements
   let to_string t =
     Printf.sprintf "%s[%s]" (Element_type.to_string t.element_type)
-      (String.concat "," (Array.to_list (Array.map string_of_int t.dims)))
-  let of_raw (dtype, dims) = create (Element_type.of_int dtype) dims
+      (String.concat "," (Iarray.to_list (Iarray.map string_of_int t.dims)))
+  let of_raw (dtype, dims) = create_iarray (Element_type.of_int dtype) dims
 end
 
 module Client = struct
@@ -66,14 +86,17 @@ module Client = struct
   let platform_name client = fst (Raw.client_info client)
   let device_kind client = snd (Raw.client_info client)
   let device_count = Raw.device_count
+  let bytes_in_use client =
+    let bytes = Raw.bytes_in_use client in
+    if bytes < 0L then None else Some bytes
 end
 
 module Buffer = struct
   type t = Raw.buffer
-  let of_bigarray client array = Raw.buffer client array false
-  let of_bf16_bits client array = Raw.buffer client array true
-  let shape t = Shape.of_raw (Raw.buffer_shape t)
-  let copy t kind ~bf16_bits =
+  let of_bigarray client (array @ local) = Raw.buffer client array false
+  let of_bf16_bits client (array @ local) = Raw.buffer client array true
+  let shape (t @ local) = Shape.of_raw (Raw.buffer_shape t)
+  let copy (t @ local) kind ~bf16_bits =
     let s = shape t in
     let expected = if bf16_bits then Element_type.BF16 else Element_type.of_kind kind in
     if expected <> Shape.element_type s then
@@ -81,8 +104,27 @@ module Buffer = struct
     let array = Genarray.create kind c_layout (Shape.dims s) in
     Raw.buffer_copy t array bf16_bits;
     array
-  let to_bigarray t ~kind = copy t kind ~bf16_bits:false
-  let to_bf16_bits t = copy t int16_unsigned ~bf16_bits:true
+  let to_bigarray (t @ local) ~kind = copy t kind ~bf16_bits:false
+  let to_bf16_bits (t @ local) = copy t int16_unsigned ~bf16_bits:true
+  let retain = Raw.buffer_retain
+  let release = Raw.buffer_release
+  let reference_count = Raw.buffer_reference_count
+
+  (* The native slots are heap objects. Give the caller only local borrows
+     of them, and hold the roots until cleanup on either return path. *)
+  type scope = { mutable owned : t list }
+  let with_scope (f : (scope @ local -> 'a) @ local once) =
+    let scope = stack_ { owned = [] } in
+    Fun.protect ~finally:(fun () -> List.iter release scope.owned)
+      (fun () -> f scope) [@nontail]
+  let register (scope @ local) t =
+    scope.owned <- t :: scope.owned;
+    t
+  let of_bigarray_in (scope @ local) client (array @ local) =
+    register scope (of_bigarray client array)
+  let of_bf16_bits_in (scope @ local) client (array @ local) =
+    register scope (of_bf16_bits client array)
+  let retain_in (scope @ local) (t @ local) = register scope (retain t)
 end
 
 module Builder = struct
@@ -97,18 +139,14 @@ module Op = struct
   let parameter builder ~index ?(name = "") shape =
     if index < 0 then invalid_arg "Openxla: negative parameter index";
     if String.contains name '\000' then invalid_arg "Openxla: parameter name contains NUL";
-    Raw.parameter builder (Element_type.to_int (Shape.element_type shape)) (Shape.dims shape) index name
-  let constant builder array = Raw.constant builder array false
-  let constant_bf16_bits builder array = Raw.constant builder array true
-  let scalar kind builder value =
-    let array = Genarray.create kind c_layout [||] in
-    Genarray.set array [||] value;
-    constant builder array
-  let scalar_f32 = scalar float32
-  let scalar_f64 = scalar float64
-  let scalar_s32 = scalar int32
-  let scalar_s64 = scalar int64
-  let scalar_pred builder flag = scalar char builder (if flag then '\001' else '\000')
+    Raw.parameter builder (Element_type.to_int (Shape.element_type shape)) (Shape.dims_iarray shape) index name
+  let constant builder (array @ local) = Raw.constant builder array false
+  let constant_bf16_bits builder (array @ local) = Raw.constant builder array true
+  let scalar_f32 = Raw.scalar_f32
+  let scalar_f64 = Raw.scalar_f64
+  let scalar_s32 = Raw.scalar_s32
+  let scalar_s64 = Raw.scalar_s64
+  let scalar_pred = Raw.scalar_pred
   let shape op = Shape.of_raw (Raw.op_shape op)
   let add = Raw.binary 0
   let sub = Raw.binary 1
@@ -151,17 +189,21 @@ module Op = struct
     let z = exp (neg (abs x)) in
     select ~mask:(ge x (zeros_like x)) ~on_true:one ~on_false:z
     |> fun numerator -> div numerator (add one z)
-  let slice ?strides op ~starts ~limits =
-    let dims = Shape.dims (shape op) in
-    let rank = Array.length dims in
-    let strides = match strides with Some s -> s | None -> Array.make rank 1 in
-    if Array.length starts <> rank || Array.length limits <> rank || Array.length strides <> rank then
+  let slice_iarray ?(strides @ local) op ~starts:(starts @ local) ~limits:(limits @ local) =
+    let input = shape op in
+    let rank = Shape.rank input in
+    let strides = match strides with Some s -> s | None -> Iarray.init rank (fun _ -> 1) in
+    if Iarray.length starts <> rank || Iarray.length limits <> rank || Iarray.length strides <> rank then
       invalid_arg "Openxla.Op.slice: expected one start, limit and stride per axis";
-    Array.iteri (fun i size ->
-      if starts.(i) < 0 || starts.(i) > limits.(i) || limits.(i) > size then
+    for i = 0 to rank - 1 do
+      let start = Iarray.get starts i and limit = Iarray.get limits i in
+      if start < 0 || start > limit || limit > Shape.dim input i then
         invalid_arg "Openxla.Op.slice: expected 0 <= start <= limit <= dimension size";
-      if strides.(i) <= 0 then invalid_arg "Openxla.Op.slice: strides must be positive") dims;
+      if Iarray.get strides i <= 0 then invalid_arg "Openxla.Op.slice: strides must be positive"
+    done;
     Raw.slice op starts limits strides
+  let slice ?strides op ~starts ~limits =
+    slice_iarray ?strides:(Option.map snapshot strides) op ~starts:(snapshot starts) ~limits:(snapshot limits)
   let index_select op ~axis ~indices =
     let input = shape op and index_shape = shape indices in
     let rank = Shape.rank input in
@@ -170,52 +212,74 @@ module Op = struct
     (match Shape.rank index_shape, Shape.element_type index_shape with
      | 1, (S32 | S64) -> ()
      | _ -> invalid_arg "Openxla.Op.index_select: expected a vector of S32 or S64 indices");
-    let dims = Shape.dims input and count = Shape.num_elements index_shape in
-    if dims.(axis) = 0 && count > 0 then
+    let size = Shape.dim input axis and count = Shape.num_elements index_shape in
+    if size = 0 && count > 0 then
       invalid_arg "Openxla.Op.index_select: cannot select from an empty axis";
-    dims.(axis) <- count;
-    ignore (Shape.create (Shape.element_type input) dims);
+    if count > size then (
+      let dims = Iarray.init rank (fun i -> if i = axis then count else Shape.dim input i) in
+      ignore (check_dims (Shape.element_type input) dims));
     Raw.gather op axis indices
-  let reshape op dims =
-    ignore (Shape.create (Shape.element_type (shape op)) dims);
+  let reshape_iarray op (dims @ local) =
+    ignore (check_dims (Shape.element_type (shape op)) dims);
     Raw.reshape op dims
-  let check_axes ~rank axes =
-    if Array.length axes > rank then invalid_arg "Openxla: too many axes";
-    let seen = Array.make rank false in
-    Array.iter (fun axis ->
+  let reshape op dims = reshape_iarray op (snapshot dims)
+
+  (* Ranks are at most 16, so one immediate integer can track every axis. *)
+  let[@zero_alloc] axes_mask ~rank (axes @ local) =
+    if Iarray.length axes > rank then invalid_arg "Openxla: too many axes";
+    let mask = ref 0 in
+    for i = 0 to Iarray.length axes - 1 do
+      let axis = Iarray.get axes i in
       if axis < 0 || axis >= rank then invalid_arg "Openxla: axis out of range";
-      if seen.(axis) then invalid_arg "Openxla: duplicate axis";
-      seen.(axis) <- true) axes
-  let transpose op axes =
+      let bit = 1 lsl axis in
+      if !mask land bit <> 0 then invalid_arg "Openxla: duplicate axis";
+      mask := !mask lor bit
+    done;
+    !mask
+  let transpose_iarray op (axes @ local) =
     let rank = Shape.rank (shape op) in
-    if Array.length axes <> rank then invalid_arg "Openxla: transpose needs one entry per axis";
-    check_axes ~rank axes;
+    if Iarray.length axes <> rank then invalid_arg "Openxla: transpose needs one entry per axis";
+    ignore (axes_mask ~rank axes);
     Raw.transpose op axes
-  let broadcast_in_dim op ~dims ~axes =
+  let transpose op axes = transpose_iarray op (snapshot axes)
+  let broadcast_in_dim_iarray op ~dims:(dims @ local) ~axes:(axes @ local) =
     let input_shape = shape op in
-    ignore (Shape.create (Shape.element_type input_shape) dims);
-    if Array.length axes <> Shape.rank input_shape then
+    ignore (check_dims (Shape.element_type input_shape) dims);
+    if Iarray.length axes <> Shape.rank input_shape then
       invalid_arg "Openxla: broadcast needs one output axis per input axis";
-    check_axes ~rank:(Array.length dims) axes;
-    Array.iteri (fun i axis ->
-      if i > 0 && axes.(i - 1) >= axis then invalid_arg "Openxla: broadcast axes must be increasing") axes;
+    ignore (axes_mask ~rank:(Iarray.length dims) axes);
+    for i = 1 to Iarray.length axes - 1 do
+      if Iarray.get axes (i - 1) >= Iarray.get axes i then
+        invalid_arg "Openxla: broadcast axes must be increasing"
+    done;
     Raw.broadcast op dims axes
+  let broadcast_in_dim op ~dims ~axes =
+    broadcast_in_dim_iarray op ~dims:(snapshot dims) ~axes:(snapshot axes)
   let convert op dtype = Raw.convert op (Element_type.to_int dtype)
 
-  let with_float_accumulator dtype op f =
+  let with_float_accumulator dtype op (f @ local) =
     match (dtype : Element_type.t) with
     | F16 | BF16 -> convert (f (convert op F32)) dtype
     | F32 | F64 -> f op
     | _ -> invalid_arg "Openxla: expected floating-point input"
 
   type reduction = Sum | Prod | Min | Max | All | Any | Mean
-  let reduce operation ?(keep_dims = false) op ~axes =
+  let reduce_iarray operation ?(keep_dims = false) op ~axes:(axes @ local) =
     let input = shape op in
     let dtype = Shape.element_type input in
     let rank = Shape.rank input in
-    let axes = Array.map (fun axis -> if axis < 0 then rank + axis else axis) axes in
-    check_axes ~rank axes;
-    let apply code x = if axes = [||] then x else Raw.reduce code x axes in
+    let count = Iarray.length axes in
+    if count > rank then invalid_arg "Openxla: too many axes";
+    let negative = ref false in
+    for i = 0 to count - 1 do
+      if Iarray.get axes i < 0 then negative := true
+    done;
+    let axes = if not !negative then axes else Iarray.init count (fun i ->
+      let axis = Iarray.get axes i in
+      if axis < 0 then rank + axis else axis)
+    in
+    let mask = axes_mask ~rank axes in
+    let apply code x = if mask = 0 then x else Raw.reduce code x axes in
     let result = match operation with
       | (All | Any) when dtype <> Pred ->
         invalid_arg "Openxla: logical reduction requires predicate input"
@@ -229,10 +293,20 @@ module Op = struct
       | Any -> apply 5 op
       | Mean -> with_float_accumulator dtype op (apply 6)
     in
-    if not keep_dims then result else
-      let dims = Shape.dims input in
-      Array.iter (fun axis -> dims.(axis) <- 1) axes;
-      reshape result dims
+    if not keep_dims || mask = 0 then result else
+      let dims = Iarray.init rank (fun i ->
+        if mask land (1 lsl i) <> 0 then 1 else Shape.dim input i) in
+      ignore (check_dims dtype dims);
+      Raw.reshape result dims
+  let reduce operation ?keep_dims op ~axes =
+    reduce_iarray operation ?keep_dims op ~axes:(snapshot axes)
+  let reduce_sum_iarray = reduce_iarray Sum
+  let reduce_prod_iarray = reduce_iarray Prod
+  let reduce_min_iarray = reduce_iarray Min
+  let reduce_max_iarray = reduce_iarray Max
+  let reduce_all_iarray = reduce_iarray All
+  let reduce_any_iarray = reduce_iarray Any
+  let reduce_mean_iarray = reduce_iarray Mean
   let reduce_sum = reduce Sum
   let reduce_prod = reduce Prod
   let reduce_min = reduce Min
@@ -243,60 +317,60 @@ module Op = struct
 
   let normalize ~logarithmic ?(axis = -1) op =
     let input = shape op in
-    let dims = Shape.dims input and axes = Array.init (Shape.rank input) Fun.id in
-    let expand x = broadcast_in_dim x ~dims ~axes in
+    let dims = Shape.dims_iarray input and axes = Iarray.init (Shape.rank input) Fun.id in
+    let expand x = broadcast_in_dim_iarray x ~dims ~axes in
     with_float_accumulator (Shape.element_type input) op (fun x ->
-      let shifted = sub x (expand (reduce_max ~keep_dims:true x ~axes:[|axis|])) in
+      let shifted = sub x (expand (reduce_max_iarray ~keep_dims:true x ~axes:[:axis:])) in
       let weights = exp shifted in
-      let total = reduce_sum ~keep_dims:true weights ~axes:[|axis|] in
+      let total = reduce_sum_iarray ~keep_dims:true weights ~axes:[:axis:] in
       if logarithmic then sub shifted (expand (log total))
       else div weights (expand total))
   let softmax = normalize ~logarithmic:false
   let log_softmax = normalize ~logarithmic:true
 
   let matmul lhs rhs =
-    let left = Shape.dims (shape lhs) and right = Shape.dims (shape rhs) in
-    let l = Array.length left and r = Array.length right in
+    let left = Shape.dims_iarray (shape lhs) and right = Shape.dims_iarray (shape rhs) in
+    let l = Iarray.length left and r = Iarray.length right in
     if l = 0 || r = 0 then invalid_arg "Openxla.Op.matmul: scalar operand";
     let rank = Stdlib.max l r in
     if rank <= 2 then dot lhs rhs else (
-      let m = if l = 1 then 1 else left.(l - 2) in
-      let k = left.(l - 1) in
-      let n = if r = 1 then 1 else right.(r - 1) in
-      if k <> right.(if r = 1 then 0 else r - 2) then
+      let m = if l = 1 then 1 else Iarray.get left (l - 2) in
+      let k = Iarray.get left (l - 1) in
+      let n = if r = 1 then 1 else Iarray.get right (r - 1) in
+      if k <> Iarray.get right (if r = 1 then 0 else r - 2) then
         invalid_arg "Openxla.Op.matmul: contracting dimensions differ";
       (* Align batch axes from the right. A missing axis behaves like size 1. *)
       let batch_dim dims i =
-        let j = i + Array.length dims - rank in
-        if j < 0 then 1 else dims.(j)
+        let j = i + Iarray.length dims - rank in
+        if j < 0 then 1 else Iarray.get dims j
       in
-      let batch = Array.init (rank - 2) (fun i ->
+      let batch = Iarray.init (rank - 2) (fun i ->
         match batch_dim left i, batch_dim right i with
         | 1, d | d, 1 -> d
         | a, b when a = b -> a
         | _ -> invalid_arg "Openxla.Op.matmul: incompatible batch dimensions") in
       let expand op input rows cols ~vector_axis =
-        let dims = Array.append batch [|rows; cols|] in
+        let dims = Iarray.append batch [:rows; cols:] in
         if dims = input then op else
-          let len = Array.length input in
-          let axes = if len = 1 then [|vector_axis|]
-            else Array.init len (fun i -> rank - len + i) in
-          broadcast_in_dim op ~dims ~axes
+          let len = Iarray.length input in
+          let axes = if len = 1 then [:vector_axis:]
+            else Iarray.init len (fun i -> rank - len + i) in
+          broadcast_in_dim_iarray op ~dims ~axes
       in
       (* Broadcast vectors directly as a row on the left or a column on the
          right. Only the synthetic matrix dimension is removed afterwards. *)
       let a = expand lhs left m k ~vector_axis:(rank - 1) in
       let b = expand rhs right k n ~vector_axis:(rank - 2) in
       let result = Raw.binary 17 a b in
-      if l = 1 then reshape result (Array.append batch [|n|])
-      else if r = 1 then reshape result (Array.append batch [|m|])
+      if l = 1 then reshape_iarray result (Iarray.append batch [:n:])
+      else if r = 1 then reshape_iarray result (Iarray.append batch [:m:])
       else result)
 end
 
 module Computation = struct
   type t = Raw.computation
   let to_hlo_text = Raw.hlo_text
-  let build root = Raw.computation [|root|] false
+  let build root = Raw.computation (stack_ [|root|]) false [@nontail]
   let tuple roots =
     if Array.length roots = 0 then invalid_arg "Openxla: empty output tuple";
     Raw.computation roots true
@@ -307,5 +381,12 @@ module Executable = struct
   let compile = Raw.compile
   (* Keep each handle rooted even if the caller mutates its argument array
      while execution releases the runtime lock. *)
-  let run executable arguments = Raw.execute executable (Array.copy arguments)
+  let run_iarray = Raw.execute
+  let run executable arguments = run_iarray executable (Iarray.of_array arguments)
+  let run_in (scope @ local) executable (arguments @ local) =
+    let outputs = run_iarray executable arguments in
+    for i = 0 to Array.length outputs - 1 do
+      ignore (Buffer.register scope outputs.(i))
+    done;
+    Iarray.of_array outputs
 end

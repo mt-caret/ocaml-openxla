@@ -380,6 +380,9 @@ let () =
       "batched matrix products and vectors", (fun () -> Batched.run client);
       "slicing and index selection", (fun () -> Indexing.run client);
       "reductions and stable softmax", (fun () -> Reductions.run client);
+      "immutable metadata and borrowed arguments", (fun () -> Metadata.run client);
+      "buffer scopes, retain and release", (fun () -> Ownership.run client);
+      "concurrent domains and release", (fun () -> Domains.run client);
       "broadcasts and arithmetic", (fun () -> broadcasts_and_unary client);
       "integer precision and scalars", (fun () -> integers_and_scalars client);
       "constants and empty tensors", (fun () -> constant_and_empty client);
@@ -392,7 +395,9 @@ let () =
       "native lifetimes and concurrent execution", lifetimes_and_threads
     ] in
     let tests =
-      if gpu then ("cross-backend compilation and GPU concurrency", fun () -> cross_backend client) :: tests
+      if gpu then
+        ("device memory release", fun () -> Ownership.device_memory client) ::
+        ("cross-backend compilation and GPU concurrency", fun () -> cross_backend client) :: tests
       else tests
     in
     List.iter (fun (name, run) -> run (); Printf.printf "%s: passed\n%!" name) tests)

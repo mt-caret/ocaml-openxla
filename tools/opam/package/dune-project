@@ -14,5 +14,6 @@
 requires the matching libopenxla.so from ocaml-openxla. Set OPENXLA_LIBRARY
 to its path. CUDA execution also requires the matching PJRT plugin.")
  (depends
-  (ocaml (>= 5.2))
+  (ocaml (>= 5.4))
+  oxcaml
   dune))

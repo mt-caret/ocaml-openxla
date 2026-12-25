@@ -7,7 +7,7 @@ license: "MIT"
 homepage: "https://github.com/mt-caret/ocaml-openxla"
 bug-reports: "https://github.com/mt-caret/ocaml-openxla/issues"
 depends: [
-  "ocaml" {>= "5.2"}
+  "ocaml" {>= "5.4"}
   "oxcaml"
   "dune" {>= "3.17"}
   "ppx_c_bindings"

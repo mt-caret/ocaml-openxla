@@ -56,9 +56,9 @@ and the CUDA profile still build and test the native implementation.
 2. If needed, use the [archive prototype](../tools/opam/package.py) to
    generate textual ML and C stubs in the locked OxCaml switch before
    publication. Run `opam exec -- python3 tools/opam/package.py 0.0.0~probe`.
-   The result under `_build` has no install-time PPX dependency. This
-   separate prototype uses portable generated code. Stock OCaml is outside
-   the supported test matrix.
+   The result under `_build` has no install-time PPX dependency. Both this
+   archive and the development package require OxCaml for modes, immutable
+   arrays and allocation checks.
 3. Tag the sources, publish a checksummed archive and document the
    matching adapter ABI. Test installation from the release URL on
    OxCaml 5.4.0+ox, followed by the CPU and optional CUDA tests and a Fox

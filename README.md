@@ -39,15 +39,23 @@ open Openxla
 
 let client = Client.cpu ()  (* or Client.gpu () with the CUDA plugin *)
 let builder = Builder.create "add"
-let shape = Shape.create Element_type.F32 [|3|]
+let shape = Shape.create_iarray F32 [:3:]
 let x = Op.parameter builder ~index:0 shape
 let y = Op.parameter builder ~index:1 shape
 let executable = Executable.compile client (Computation.build (Op.add x y))
+
+let add a b =
+  Buffer.with_scope (fun scope ->
+    let a = Buffer.of_bigarray_in scope client a in
+    let b = Buffer.of_bigarray_in scope client b in
+    let outputs = Executable.run_in scope executable (stack_ [:a; b:]) in
+    Buffer.to_bigarray (Iarray.get outputs 0) ~kind:Bigarray.float32 [@nontail])
 ```
 
-Use `Buffer.of_bigarray`, `Executable.run`, and `Buffer.to_bigarray` to supply
-inputs and read results. See the [complete example](examples/vector_add.ml).
-Native resources are managed by the GC.
+The returned Bigarray is a host copy. The scope releases all three device
+buffers when the callback returns or raises. Use `Buffer.retain` to keep a
+device result, then `Buffer.release` when done. See the
+[complete example](examples/vector_add.ml) and [buffer lifetime guide](docs/building.md#buffer-lifetimes).
 
 ## License
 

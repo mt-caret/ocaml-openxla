@@ -41,16 +41,20 @@ struct Computation {
   std::mutex mutex;
   std::string hlo;
 };
-struct Buffer {
+struct Storage {
   Client client;
   std::unique_ptr<xla::PjRtBuffer> value;
-  Buffer(Client c, std::unique_ptr<xla::PjRtBuffer> buffer)
+  Storage(Client c, std::unique_ptr<xla::PjRtBuffer> buffer)
       : client(std::move(c)), value(std::move(buffer)) {
     // PJRT's C API client initializes its shape cache lazily. Populate it
     // before sharing the buffer with concurrent OCaml callers.
     (void)value->on_device_shape();
   }
 };
+// Each OCaml custom block owns one stable Buffer slot until finalization.
+// Release clears just this slot. An in-flight transfer or execution holds
+// its own reference even while another domain releases the caller's slot.
+using Buffer = std::shared_ptr<Storage>;
 struct Executable {
   Client client;
   std::unique_ptr<xla::PjRtLoadedExecutable> value;
@@ -212,6 +216,35 @@ int ClientDeviceCount(void* client, int* out) {
     return absl::OkStatus();
   });
 }
+int ClientBytesInUse(void* client, int64_t* out) {
+  return Guard([&]() -> absl::Status {
+    const auto& c = *static_cast<Client*>(client);
+    if (c->addressable_devices().empty()) return Invalid("Client has no addressable device");
+    auto stats = c->addressable_devices()[0]->GetAllocatorStats();
+    if (!stats.ok() && !absl::IsUnimplemented(stats.status())) return stats.status();
+    *out = stats.ok() ? stats->bytes_in_use : -1;
+    return absl::OkStatus();
+  });
+}
+absl::StatusOr<Buffer> Borrow(void* handle) {
+  Buffer buffer = std::atomic_load(static_cast<Buffer*>(handle));
+  if (!buffer) return Invalid("Buffer has been released");
+  return buffer;
+}
+int BufferRetain(void* handle, void** out) {
+  return Guard([&]() -> absl::Status {
+    TRY(buffer, Borrow(handle));
+    *out = new Buffer(std::move(buffer));
+    return absl::OkStatus();
+  });
+}
+void BufferRelease(void* handle) {
+  std::atomic_store(static_cast<Buffer*>(handle), Buffer{});
+}
+int64_t BufferReferenceCount(void* handle) {
+  Buffer buffer = std::atomic_load(static_cast<Buffer*>(handle));
+  return buffer ? buffer.use_count() - 1 : 0;
+}
 int BufferCreate(void* client, const ox_shape* s, const void* data, size_t bytes, void** out) {
   return Guard([&]() -> absl::Status {
     TRY(shape, Shape(*s));
@@ -223,16 +256,20 @@ int BufferCreate(void* client, const ox_shape* s, const void* data, size_t bytes
     TRY(buffer, c->BufferFromHostBuffer(data, shape.element_type(), shape.dimensions(),
         std::nullopt, xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
         nullptr, memory, nullptr));
-    *out = new Buffer{c, std::move(buffer)};
+    *out = new Buffer(std::make_shared<Storage>(c, std::move(buffer)));
     return absl::OkStatus();
   });
 }
-int BufferShape(void* buffer, ox_shape* out) {
-  return Guard([&]() { return ExportShape(static_cast<Buffer*>(buffer)->value->on_device_shape(), out); });
-}
-int BufferCopy(void* buffer, void* data, size_t bytes) {
+int BufferShape(void* handle, ox_shape* out) {
   return Guard([&]() -> absl::Status {
-    TRY(literal, static_cast<Buffer*>(buffer)->value->ToLiteralSync());
+    TRY(buffer, Borrow(handle));
+    return ExportShape(buffer->value->on_device_shape(), out);
+  });
+}
+int BufferCopy(void* handle, void* data, size_t bytes) {
+  return Guard([&]() -> absl::Status {
+    TRY(buffer, Borrow(handle));
+    TRY(literal, buffer->value->ToLiteralSync());
     auto shape = xla::ShapeUtil::MakeShape(literal->shape().element_type(), literal->shape().dimensions());
     auto row_major = literal->Relayout(shape);
     if (bytes != static_cast<size_t>(row_major.size_bytes())) return Invalid("Output size mismatch");
@@ -545,16 +582,19 @@ int Execute(void* executable, void* const* arguments, int count, void** outputs)
     auto* e = static_cast<Executable*>(executable);
     if (count != e->shape.parameters_size()) return Invalid("Incorrect number of executable arguments");
     std::vector<std::vector<xla::PjRtBuffer*>> inputs(1);
+    std::vector<Buffer> borrowed;
+    borrowed.reserve(count);
     xla::ExecuteOptions options;
     options.strict_shape_checking = true;
     for (int i = 0; i < count; ++i) {
-      auto* buffer = static_cast<Buffer*>(arguments[i]);
+      TRY(buffer, Borrow(arguments[i]));
       if (buffer->client != e->client) return Invalid("Buffer belongs to a different client");
       if (!xla::ShapeUtil::Compatible(buffer->value->on_device_shape(), e->shape.parameters(i)))
         return Invalid("Argument element type or dimensions do not match the computation");
       if (buffer->value->device() != e->value->addressable_devices()[0])
         return Invalid("Buffer is on a different device from the executable");
       inputs[0].push_back(buffer->value.get());
+      borrowed.push_back(std::move(buffer));
       options.non_donatable_input_indices.insert(i);
     }
     TRY(results, e->value->Execute(inputs, options));
@@ -563,7 +603,8 @@ int Execute(void* executable, void* const* arguments, int count, void** outputs)
     std::vector<std::unique_ptr<Buffer>> owned;
     for (auto& result : results[0]) {
       CHECK_STATUS(result->GetReadyFuture().Await());
-      owned.push_back(std::make_unique<Buffer>(e->client, std::move(result)));
+      owned.push_back(std::make_unique<Buffer>(
+          std::make_shared<Storage>(e->client, std::move(result))));
     }
     for (size_t i = 0; i < owned.size(); ++i) outputs[i] = owned[i].release();
     return absl::OkStatus();
@@ -572,7 +613,8 @@ int Execute(void* executable, void* const* arguments, int count, void** outputs)
 
 const ox_api api = {
     sizeof(ox_api), Error, Destroy, ClientCreate, GpuCreate, ClientInfo, ClientDeviceCount,
-    BufferCreate, BufferShape, BufferCopy, BuilderCreate, Parameter, Constant,
+    ClientBytesInUse, BufferCreate, BufferRetain, BufferRelease, BufferReferenceCount,
+    BufferShape, BufferCopy, BuilderCreate, Parameter, Constant,
     Binary, Unary, Select, Slice, Gather, Reshape, Transpose, Broadcast, Reduce, Convert, OpShape,
     ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute};
 }  // namespace

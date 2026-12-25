@@ -1,6 +1,6 @@
 (executable
  (name bindings)
- (modules bindings batched indexing reductions)
+ (modules bindings batched indexing reductions metadata domains ownership)
  (modes byte exe)
  (libraries openxla bigarray threads))
 
@@ -28,6 +28,11 @@
  (alias check-driver)
  (deps test_prepare.py ../tools/prepare.py ../tools/common.py)
  (action (run python3 test_prepare.py)))
+
+(rule
+ (alias check-driver)
+ (deps test_modes.py ../lib/openxla.mli)
+ (action (run python3 test_modes.py %{ocamlc} ../lib/openxla.mli)))
 
 (alias
  (name runtest)
