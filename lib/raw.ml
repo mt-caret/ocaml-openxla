@@ -595,16 +595,10 @@ let execute executable (arguments @ local) (mixed @ local) =
   let slots = execute_slots executable arguments mixed in
   (* PJRT may decline donation. Only a consumed input transfers its accounting block.
      [run_donating] and [run_map] release the input slots after this call. *)
-  let donors = Array.create ~len:(List.length mixed) Null in
-  let rec collect i (args @ local) =
-    match args with
-    | [] -> ()
-    | Borrow _ :: rest -> collect (i + 1) rest
-    | Donate b :: rest ->
-      donors.(i) <- b.handle.memory;
-      collect (i + 1) rest
-  in
-  collect 0 mixed;
+  let donors = Array.create_local ~len:(List.length mixed) Null in
+  [%template List.iteri [@mode local]] mixed ~f:(fun i -> function
+    | Borrow _ -> ()
+    | Donate b -> donors.(i) <- b.handle.memory);
   Array.map slots ~f:(fun slot ->
     let memory =
       match donated_parameter slot with
@@ -612,4 +606,5 @@ let execute executable (arguments @ local) (mixed @ local) =
       | i -> Or_null.value_exn donors.(i)
     in
     { handle = { slot; memory = This memory } })
+  [@nontail]
 ;;
