@@ -28,7 +28,7 @@ static inline int ox_width(int dtype) {
 enum ox_binary {
   OX_ADD, OX_SUB, OX_MUL, OX_DIV, OX_MIN, OX_MAX, OX_DOT,
   OX_EQ, OX_NE, OX_LT, OX_LE, OX_GT, OX_GE, OX_AND, OX_OR, OX_XOR, OX_POW,
-  OX_BATCH_MATMUL
+  OX_BATCH_MATMUL, OX_MATMUL_F32
 };
 enum ox_unary {
   OX_NEG, OX_EXP, OX_LOG, OX_TANH, OX_SQRT, OX_ABS,

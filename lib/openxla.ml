@@ -586,7 +586,7 @@ module Op = struct
   let softmax = normalize ~logarithmic:false
   let log_softmax = normalize ~logarithmic:true
 
-  let matmul lhs rhs =
+  let matmul_with ~dot ~batched lhs rhs =
     let left = Shape.dims_iarray (shape lhs)
     and right = Shape.dims_iarray (shape rhs) in
     let l = Iarray.length left
@@ -630,12 +630,19 @@ module Op = struct
          the synthetic matrix dimension is removed afterwards. *)
       let a = expand lhs left m k ~vector_axis:(rank - 1) in
       let b = expand rhs right k n ~vector_axis:(rank - 2) in
-      let result = Raw.binary 17 a b in
+      let result = batched a b in
       if l = 1
       then reshape_iarray result (Iarray.append batch [: n :])
       else if r = 1
       then reshape_iarray result (Iarray.append batch [: m :])
       else result)
+  ;;
+
+  let matmul = matmul_with ~dot ~batched:(Raw.binary 17)
+
+  let matmul_f32 =
+    let dot = Raw.binary 18 in
+    matmul_with ~dot ~batched:dot
   ;;
 end
 

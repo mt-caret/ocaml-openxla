@@ -230,6 +230,10 @@ module Op : sig
       give a scalar. *)
   val matmul : t -> t -> t
 
+  (** Same shapes as [matmul], with two [BF16] operands and an [F32] result. XLA receives
+      the output precision on the dot operation before rounding. *)
+  val matmul_f32 : t -> t -> t
+
   val eq : t -> t -> t
   val ne : t -> t -> t
   val lt : t -> t -> t

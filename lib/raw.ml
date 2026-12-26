@@ -424,7 +424,9 @@ let scalar_pred builder x =
 let binary operation lhs rhs =
   [%c.alloc
     ({|
-    RETURN_OP(binary, Int_val(%{operation:int value}), OP(%{lhs:op value}), OP(%{rhs:op value}));
+    int operation = Int_val(%{operation:int value});
+    if (operation == OX_MATMUL_F32) require_abi7();
+    RETURN_OP(binary, operation, OP(%{lhs:op value}), OP(%{rhs:op value}));
   |}
      : op value)]
 ;;

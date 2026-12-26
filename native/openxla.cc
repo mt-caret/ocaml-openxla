@@ -352,11 +352,20 @@ int Binary(int operation, void* lhs, void* rhs, void** out) {
       case OX_MIN: value = xla::Min(a.value, b.value); break;
       case OX_MAX: value = xla::Max(a.value, b.value); break;
       case OX_DOT: value = xla::Dot(a.value, b.value); break;
+      case OX_MATMUL_F32:
       case OX_BATCH_MATMUL: {
         // The OCaml side already broadcast both operands to the same batch shape.
         TRY(left, a.builder->value.GetShape(a.value));
         TRY(right, b.builder->value.GetShape(b.value));
         const int rank = left.dimensions().size();
+        if (operation == OX_MATMUL_F32) {
+          if (left.element_type() != xla::BF16 || right.element_type() != xla::BF16)
+            return Invalid("matmul_f32 expects two BF16 operands");
+          if (rank <= 2 && right.dimensions().size() <= 2) {
+            value = xla::Dot(a.value, b.value, nullptr, xla::F32);
+            break;
+          }
+        }
         if (rank < 3 || left.dimensions().size() != right.dimensions().size())
           return Invalid("Batched matrix multiplication requires matching ranks of at least three");
         xla::DotDimensionNumbers dims;
@@ -366,7 +375,9 @@ int Binary(int operation, void* lhs, void* rhs, void** out) {
         }
         dims.add_lhs_contracting_dimensions(rank - 1);
         dims.add_rhs_contracting_dimensions(rank - 2);
-        value = xla::DotGeneral(a.value, b.value, dims);
+        value = operation == OX_MATMUL_F32
+                    ? xla::DotGeneral(a.value, b.value, dims, nullptr, xla::F32)
+                    : xla::DotGeneral(a.value, b.value, dims);
         break;
       }
       case OX_EQ: value = xla::Eq(a.value, b.value); break;
