@@ -13,6 +13,7 @@
     for completion. Input donation is opt-in. *)
 
 open! Base
+open! Ox_kernel
 
 (** An error reported by the native backend or its loader. Invalid OCaml arguments may
     also raise [Invalid_argument]. A native graph-construction error may leave the builder
@@ -200,12 +201,16 @@ module Op : sig
     -> (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t @ local
     -> t
 
+  (** Numeric constants take unboxed Ox values, e.g. [scalar_f32 builder #1.25s]. Native
+      code passes the number directly to C. Constructing the operation still allocates its
+      handle. *)
+  val scalar_f32 : Builder.t -> f32 -> t
+
+  val scalar_f64 : Builder.t -> f64 -> t
+  val scalar_s32 : Builder.t -> i32 -> t
+  val scalar_s64 : Builder.t -> i64 -> t
   val scalar_pred : Builder.t -> bool -> t
-  val scalar_f32 : Builder.t -> float @ local -> t
-  val scalar_f64 : Builder.t -> float @ local -> t
-  val scalar_s32 : Builder.t -> int32 @ local -> t
-  val scalar_s64 : Builder.t -> int64 @ local -> t
-  val shape : t -> Shape.t
+  val shape : t @ local -> Shape.t
   val add : t -> t -> t
   val sub : t -> t -> t
   val mul : t -> t -> t
@@ -281,6 +286,9 @@ module Op : sig
   (** Join one or more tensors along [axis]. Element types and all other dimensions must
       match. Negative axes count from the end. *)
   val concatenate : t array -> axis:int -> t
+
+  (** As [concatenate], borrowing the immutable operand array for this call. *)
+  val concatenate_iarray : t iarray @ local -> axis:int -> t
 
   val reshape : t -> int array -> t
 
@@ -373,6 +381,10 @@ module Computation : sig @@ portable
       again. Aliases default to the empty list and require separate permission at
       execution time. *)
   val tuple : ?aliases:alias list -> Op.t array -> t
+
+  (** As [tuple], borrowing the immutable roots and aliases for this call. Both arrays may
+      be stack allocated. *)
+  val tuple_iarray : ?aliases:alias iarray @ local -> Op.t iarray @ local -> t
 
   (** Unoptimized HLO for inspecting the computation before compilation. *)
   val to_hlo_text : t -> string

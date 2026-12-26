@@ -1,8 +1,8 @@
 open! Base
+open! Ox_kernel
 
-(* The public API supplies abstract handles and C-layout host arrays. Keep every primitive
-   boxed so the native and bytecode C entry points agree. [%c.alloc] roots the
-   interpolated OCaml arguments until CAMLreturn. *)
+(* [%c.alloc] roots the interpolated OCaml arguments until CAMLreturn. Numeric scalar
+   inputs have separate native and bytecode entry points below. *)
 type client : value mod contended portable
 type buffer_slot : value mod contended portable
 type buffer_memory : value non_float mod contended portable
@@ -37,6 +37,7 @@ type ('a, 'b) host = ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t
 [%%c
   {|
 #include "interop.h"
+#include <caml/float32.h>
 
 /* Arguments to a blocking call must already be stable C pointers or scalars.
    Capture a native error before reacquiring the runtime and running signals. */
@@ -287,8 +288,7 @@ let constant builder (array @ local) bf16_bits =
 
 [%%c
   {|
-/* The adapter copies a constant synchronously. Keep scalar payloads on
-   the C stack and keep the OCaml primitive boxed for bytecode. */
+/* The adapter copies a constant synchronously. Keep the payload on the C stack. */
 static value scalar_constant(value builder, int dtype, const void *data) {
   CAMLparam1(builder);
   CAMLlocal1(result);
@@ -299,6 +299,22 @@ static value scalar_constant(value builder, int dtype, const void *data) {
                       &Handle(result)->pointer));
   CAMLreturn(result);
 }
+
+/* The bytecode interpreter passes boxed values. Extract the number before
+   scalar_constant roots the builder and allocates the result handle. */
+#define SCALAR(name, type, dtype, unpack) \
+  CAMLprim value caml_openxla_scalar_##name(value builder, type x) { \
+    return scalar_constant(builder, dtype, &x); \
+  } \
+  CAMLprim value caml_openxla_scalar_##name##_bytecode(value builder, value x) { \
+    return caml_openxla_scalar_##name(builder, unpack(x)); \
+  }
+
+SCALAR(f32, float, OX_F32, Float32_val)
+SCALAR(f64, double, OX_F64, Double_val)
+SCALAR(s32, int32_t, OX_S32, Int32_val)
+SCALAR(s64, int64_t, OX_S64, Int64_val)
+#undef SCALAR
 
 #define OP(x) get_handle((x), OX_OP)
 
@@ -322,41 +338,35 @@ static value axis_op(int (*field)(void *, int, const int64_t *, void **),
 }
 |}]
 
-let scalar_f32 builder (x @ local) =
-  [%c.alloc
-    ({|
-    float n = (float)Double_val(%{x:float local_value});
-    CAMLreturn(scalar_constant(%{builder:builder value}, OX_F32, &n));
-  |}
-     : op value)]
-;;
+(* ppx_c_bindings generates only a native primitive for an unboxed argument. Name both
+   entry points explicitly to keep bytecode support. *)
+external scalar_f32
+  :  builder
+  -> f32
+  -> op
+  @@ portable
+  = "caml_openxla_scalar_f32_bytecode" "caml_openxla_scalar_f32"
 
-let scalar_f64 builder (x @ local) =
-  [%c.alloc
-    ({|
-    double n = Double_val(%{x:float local_value});
-    CAMLreturn(scalar_constant(%{builder:builder value}, OX_F64, &n));
-  |}
-     : op value)]
-;;
+external scalar_f64
+  :  builder
+  -> f64
+  -> op
+  @@ portable
+  = "caml_openxla_scalar_f64_bytecode" "caml_openxla_scalar_f64"
 
-let scalar_s32 builder (x @ local) =
-  [%c.alloc
-    ({|
-    int32_t n = Int32_val(%{x:int32 local_value});
-    CAMLreturn(scalar_constant(%{builder:builder value}, OX_S32, &n));
-  |}
-     : op value)]
-;;
+external scalar_s32
+  :  builder
+  -> i32
+  -> op
+  @@ portable
+  = "caml_openxla_scalar_s32_bytecode" "caml_openxla_scalar_s32"
 
-let scalar_s64 builder (x @ local) =
-  [%c.alloc
-    ({|
-    int64_t n = Int64_val(%{x:int64 local_value});
-    CAMLreturn(scalar_constant(%{builder:builder value}, OX_S64, &n));
-  |}
-     : op value)]
-;;
+external scalar_s64
+  :  builder
+  -> i64
+  -> op
+  @@ portable
+  = "caml_openxla_scalar_s64_bytecode" "caml_openxla_scalar_s64"
 
 let scalar_pred builder x =
   [%c.alloc
@@ -485,22 +495,22 @@ let convert operand dtype =
      : op value)]
 ;;
 
-let op_shape operand =
+let op_shape (operand @ local) =
   [%c.alloc
     ({|
     ox_shape shape;
-    check(api->op_shape(OP(%{operand:op value}), &shape));
+    check(api->op_shape(OP(%{operand:op local_value}), &shape));
     CAMLreturn(export_shape(&shape));
   |}
      : shape value)]
 ;;
 
-let computation (roots @ local) tuple aliases =
+let computation (roots @ local) tuple (aliases @ local) =
   [%c.alloc
     ({|
     CAMLlocal1(result);
-    mlsize_t count = Wosize_val(%{roots:op array local_value});
-    mlsize_t pairs = Wosize_val(%{aliases:alias array value});
+    mlsize_t count = Wosize_val(%{roots:op iarray local_value});
+    mlsize_t pairs = Wosize_val(%{aliases:alias iarray local_value});
     if (count < 1 || count > INT_MAX) caml_invalid_argument("Openxla: invalid root count");
     if (pairs > count) caml_invalid_argument("Openxla: more aliases than outputs");
     result = allocate_handle(OX_COMPUTATION, 1024 * 1024);

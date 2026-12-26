@@ -232,6 +232,18 @@ buffers from an enclosing scope or the caller untouched.
 The private [C interface](../native/openxla.h) separates the OCaml stubs
 from [the XLA C++ adapter](../native/openxla.cc).
 
+Numeric scalar constructors take unboxed Ox values. Use
+`Op.scalar_f32 builder #1.25s`, `Op.scalar_f64 builder #1.25`,
+`Op.scalar_s32 builder #42l` or `Op.scalar_s64 builder #42L`.
+For an existing boxed `float32`, pass `F32.unbox x`. To round an unboxed
+double to single precision, pass `F32.of_f64 x`.
+
+The bindings use `ox.kernel` for these types. Loading the full `ox`
+library in the bytecode toplevel initializes `Native_witness`, which
+requires a 64-bit native executable. Each scalar constructor has two C
+entry points. Native code passes the number directly and the bytecode
+stub unpacks it. Both allocate an operation handle.
+
 Buffers and executables retain their client. Each operation retains its
 builder. Use a fresh builder for each computation, and avoid concurrent
 access to a builder. Transfers copy data. Execution waits for results.
@@ -241,6 +253,9 @@ to each borrowed buffer until it finishes. For independent release across
 domains, give each domain its own handle using `Buffer.retain`.
 
 Shapes store immutable dimensions. The `_iarray` operations can borrow
-stack-allocated axes. The array APIs still snapshot mutable caller data.
+stack-allocated axes, operands and output roots. For example,
+`Op.concatenate_iarray (stack_ [:x; y:]) ~axis:0` joins two operations,
+and `Computation.tuple_iarray (stack_ [:x; y:])` returns them separately.
+The array APIs still snapshot mutable caller data.
 In particular, use `Executable.run_iarray` to avoid copying an input array
 while keeping its elements rooted across the blocking call.

@@ -4,7 +4,7 @@ open Openxla
 
 let reject f =
   match f () with
-  | _ -> failwith "Expected invalid shape or axes"
+  | _ -> failwith "Expected invalid metadata"
   | exception Invalid_argument _ -> ()
 ;;
 
@@ -59,7 +59,11 @@ let run client =
       (Array2.of_array float32 c_layout [| [| 1.; 2.; 3. |]; [| 4.; 5.; 6. |] |])
   in
   let constant = borrowed_constant builder data in
-  let program = Computation.tuple [| sums; constant |] in
+  reject (fun () -> Op.concatenate_iarray [::] ~axis:0);
+  reject (fun () -> Op.concatenate_iarray [: sums; x :] ~axis:0);
+  reject (fun () -> Computation.tuple_iarray [::]);
+  let joined = Op.concatenate_iarray (stack_ [: sums; x :]) ~axis:(-1) in
+  let program = Computation.tuple_iarray (stack_ [: sums; constant; joined :]) in
   let input = Buffer.of_bigarray client data in
   Genarray.fill data 0.;
   let results = Executable.run (Executable.compile client program) [| input |] in
@@ -68,5 +72,13 @@ let run client =
   assert (Float.(sums.{0, 0} = 14. && sums.{1, 0} = 14.));
   assert (check_shape (Buffer.shape results.(1)));
   let copy = array2_of_genarray (Buffer.to_bigarray results.(1) ~kind:float32) in
-  assert (Float.(copy.{0, 0} = 1. && copy.{1, 2} = 6.))
+  assert (Float.(copy.{0, 0} = 1. && copy.{1, 2} = 6.));
+  [%test_eq: int iarray] (Shape.dims_iarray (Buffer.shape results.(2))) [: 2; 4 :];
+  let joined = array2_of_genarray (Buffer.to_bigarray results.(2) ~kind:float32) in
+  for i = 0 to 1 do
+    [%test_eq: float] joined.{i, 0} sums.{i, 0};
+    for j = 0 to 2 do
+      [%test_eq: float] joined.{i, j + 1} copy.{i, j}
+    done
+  done
 ;;

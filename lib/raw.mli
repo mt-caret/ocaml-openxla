@@ -1,8 +1,9 @@
 @@ portable
 
-(** Private, boxed C primitives. [Openxla] manages ownership of the returned handles. *)
+(** Private C primitives. [Openxla] manages ownership of the returned handles. *)
 
 open! Base
+open! Ox_kernel
 
 type client : value mod contended portable
 type buffer_handle : value mod contended portable
@@ -41,10 +42,10 @@ val buffer_copy : buffer @ local -> ('a, 'b) host -> bool -> unit
 val builder : string -> builder
 val parameter : builder -> int -> int iarray @ local -> int -> string -> op
 val constant : builder -> ('a, 'b) host @ local -> bool -> op
-val scalar_f32 : builder -> float @ local -> op
-val scalar_f64 : builder -> float @ local -> op
-val scalar_s32 : builder -> int32 @ local -> op
-val scalar_s64 : builder -> int64 @ local -> op
+val scalar_f32 : builder -> f32 -> op
+val scalar_f64 : builder -> f64 -> op
+val scalar_s32 : builder -> i32 -> op
+val scalar_s64 : builder -> i64 -> op
 val scalar_pred : builder -> bool -> op
 val binary : int -> op -> op -> op
 val unary : int -> op -> op
@@ -58,8 +59,8 @@ val transpose : op -> int iarray @ local -> op
 val reduce : int -> op -> int iarray @ local -> op
 val broadcast : op -> int iarray @ local -> int iarray @ local -> op
 val convert : op -> int -> op
-val op_shape : op -> shape
-val computation : op array @ local -> bool -> alias array -> computation
+val op_shape : op @ local -> shape
+val computation : op iarray @ local -> bool -> alias iarray @ local -> computation
 val hlo_text : computation -> string
 val compile : client -> computation -> executable
 val execute : executable -> buffer iarray @ local -> argument list @ local -> buffer array

@@ -11,6 +11,7 @@ depends: [
   "oxcaml"
   "base"
   "dune" {>= "3.17"}
+  "ox"
   "ppx_c_bindings"
   "ppx_jane"
   "ppxlib"
