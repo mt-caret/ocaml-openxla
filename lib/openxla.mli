@@ -5,7 +5,9 @@
     concurrently.
 
     Use [Buffer.with_scope] or [Buffer.release] for deterministic buffer cleanup.
-    Unreleased handles have GC finalizers as a fallback.
+    Unreleased handles have GC finalizers as a fallback. The GC accounts for a buffer's
+    logical byte size once across retained handles. Successful donation transfers that
+    accounting to the result.
 
     Compilation, transfers and execution release the OCaml runtime lock. Execution waits
     for completion. Input donation is opt-in. *)

@@ -152,6 +152,22 @@ static void *get_handle(value v, int kind) {
     caml_invalid_argument("Openxla: invalid native handle");
   return Handle(v)->pointer;
 }
+/* Each backing buffer has one dependent-memory block, shared across retained
+   slots and transferred on successful donation. The GC sees the same block
+   at allocation and finalization, even if an alias outlives the first slot. */
+static void finalize_buffer_memory(value v) {
+  caml_free_dependent_memory(v, *(size_t *)Data_custom_val(v));
+}
+static struct custom_operations buffer_memory_ops = {
+  "ocaml_openxla.buffer_memory.v1", finalize_buffer_memory, custom_compare_default,
+  custom_hash_default, custom_serialize_default, custom_deserialize_default,
+  custom_compare_ext_default, custom_fixed_length_default
+};
+
+/* Raw.buffer is unboxed. The first field of Raw.buffer_handle is the slot. */
+static void *get_buffer(value buffer) {
+  return get_handle(Field(buffer, 0), OX_BUFFER);
+}
 /* Exactly one source is populated. Validate immutable arguments before
    allocating, then copy only stable pointers and flags into the call. */
 static void read_arguments(value array, value mixed, int count, ox_argument *out) {
@@ -160,7 +176,7 @@ static void read_arguments(value array, value mixed, int count, ox_argument *out
     for (; Is_block(mixed); mixed = Field(mixed, 1), ++i) {
       if (i >= count) caml_invalid_argument("Openxla: too many executable arguments");
       value argument = Field(mixed, 0);
-      void *buffer = get_handle(Field(argument, 0), OX_BUFFER);
+      void *buffer = get_buffer(Field(argument, 0));
       /* Raw.argument has two block constructors, Borrow (0) and Donate (1). */
       if (out) out[i] = (ox_argument){buffer, Tag_val(argument) == 1};
     }
@@ -169,7 +185,7 @@ static void read_arguments(value array, value mixed, int count, ox_argument *out
     if (Wosize_val(array) != (mlsize_t)count)
       caml_invalid_argument("Openxla: incorrect number of executable arguments");
     for (int i = 0; i < count; ++i) {
-      void *buffer = get_handle(Field(array, i), OX_BUFFER);
+      void *buffer = get_buffer(Field(array, i));
       if (out) out[i] = (ox_argument){buffer, 0};
     }
   }

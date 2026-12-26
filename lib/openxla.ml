@@ -666,8 +666,8 @@ module Executable = struct
   let run executable arguments = run_iarray executable (Iarray.of_array arguments)
 
   let owned_results (outputs : Buffer.t array) : Buffer.t list @ unique =
-    (* A fresh private result array owns each slot exactly once. Transfer those slots into
-       a list that can be consumed by pattern matching. *)
+    (* A fresh private result array owns each slot exactly once. [Array.fold_right]
+       aliases its accumulator, so keep this list unique as we build it. *)
     let rec collect i (acc @ unique) : Buffer.t list @ unique =
       if i < 0 then acc else collect (i - 1) ({ Raw.handle = outputs.(i).handle } :: acc)
     in
@@ -682,13 +682,10 @@ module Executable = struct
     | Borrow of Buffer.t @@ aliased
     | Donate of Buffer.t
 
-  let rec release_donors (arguments @ local) =
-    match arguments with
-    | [] -> ()
-    | Borrow _ :: rest -> release_donors rest
-    | Donate b :: rest ->
-      Raw.buffer_release b;
-      release_donors rest
+  let release_donors (arguments @ local) =
+    [%template List.iter [@mode local]] arguments ~f:(function
+      | Borrow _ -> ()
+      | Donate b -> Raw.buffer_release b)
   ;;
 
   let run_donating executable (arguments @ local unique) : Buffer.t list @ unique =
@@ -704,10 +701,9 @@ module Executable = struct
 
   let run_in (scope @ local) executable (arguments @ local) =
     let outputs = run_iarray executable arguments in
-    for i = 0 to Array.length outputs - 1 do
-      ignore (Buffer.register scope outputs.(i))
-    done;
-    Iarray.of_array outputs
+    exclave_
+    Iarray.Local.init_with_globals (Array.length outputs) ~f:(fun i ->
+      Buffer.register scope outputs.(i))
   ;;
 
   let run_map
@@ -724,23 +720,22 @@ module Executable = struct
         | true ->
           (* The callback has finished. Only handles registered with this specific scope
              are ours to give away, even for nested scopes. *)
-          let rec collect i owned (acc @ local) = exclave_
-            if i < 0
-            then acc
-            else (
-              let b = Iarray.get arguments i in
-              (* Uploads in argument order are registered in reverse order. *)
-              match owned with
-              | x :: xs when phys_equal x b -> collect (i - 1) xs (Donate b :: acc)
-              | _ ->
-                let arg =
-                  if List.exists scope.owned ~f:(fun x -> phys_equal x b)
-                  then Donate b
-                  else Borrow b
-                in
-                collect (i - 1) owned (arg :: acc))
+          let _, mixed =
+            Iarray.Local.fold_right
+              arguments
+              ~init:(scope.owned, [])
+              ~f:(fun b (owned, args) -> exclave_
+                (* Uploads in argument order are registered in reverse order. *)
+                match owned with
+                | x :: xs when phys_equal x b -> xs, Donate b :: args
+                | _ ->
+                  let arg =
+                    if List.exists scope.owned ~f:(fun x -> phys_equal x b)
+                    then Donate b
+                    else Borrow b
+                  in
+                  owned, arg :: args)
           in
-          let mixed = collect (Iarray.length arguments - 1) scope.owned [] in
           Raw.execute executable [::] mixed [@nontail])
     in
     (* Only the callback borrows these fresh handles. On failure release the current
