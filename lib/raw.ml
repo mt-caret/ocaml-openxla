@@ -4,11 +4,18 @@ open! Base
    boxed so the native and bytecode C entry points agree. [%c.alloc] roots the
    interpolated OCaml arguments until CAMLreturn. *)
 type client : value mod contended portable
-type buffer_handle : value mod contended portable
+type buffer_slot : value mod contended portable
+type buffer_memory : value non_float mod contended portable
 
-(* Each successful upload, retain or execution result has its own custom block. Give fresh
-   slots a unique OCaml owner without changing their C representation. The PPX's boxed
-   primitives return ordinary values. *)
+(* [read_arguments] reads the slot from the first field. A handle can relinquish its
+   reference to the accounting block independently of the other owners. *)
+type buffer_handle =
+  { slot : buffer_slot
+  ; mutable memory : buffer_memory or_null [@atomic]
+  }
+
+(* Each upload, retain or execution result has its own slot. The unboxed wrapper gives the
+   slot a unique OCaml owner. The PPX's boxed primitives return ordinary values. *)
 type buffer = { handle : buffer_handle @@ aliased } [@@unboxed]
 
 type argument =
@@ -130,66 +137,92 @@ let bytes_in_use client =
      : int64 value)]
 ;;
 
-let buffer client (array @ local) bf16_bits =
+let buffer_memory slot =
+  [%c.alloc
+    ({|
+    ox_shape shape;
+    check(api->buffer_shape(get_handle(%{slot:buffer_slot value}, OX_BUFFER), &shape));
+    size_t bytes = shape_bytes(&shape);
+    value memory = caml_alloc_custom_dep(&buffer_memory_ops, sizeof(size_t), bytes);
+    *(size_t *)Data_custom_val(memory) = bytes;
+    CAMLreturn(memory);
+  |}
+     : buffer_memory value)]
+;;
+
+let upload client (array @ local) bf16_bits =
   [%c.alloc
     ({|
     CAMLlocal1(result);
     ox_shape shape;
     size_t bytes = input_shape(%{array:('a, 'b) host local_value}, %{bf16_bits:bool value}, &shape);
-    result = allocate_handle(OX_BUFFER, bytes);
+    result = allocate_handle(OX_BUFFER, 0);
     void *c = get_handle(%{client:client value}, OX_CLIENT);
     void *data = Caml_ba_data_val(%{array});
     struct handle *owner = Handle(result);
     BLOCKING_CALL(api->buffer_create(c, &shape, data, bytes, &owner->pointer));
     CAMLreturn(result);
   |}
-     : buffer_handle value)]
+     : buffer_slot value)]
 ;;
 
-let buffer_retain (buffer @ local) =
+let buffer client (array @ local) bf16_bits =
+  let slot = upload client array bf16_bits in
+  { slot; memory = This (buffer_memory slot) }
+;;
+
+let retain_slot (buffer @ local) =
   [%c.alloc
     ({|
     CAMLlocal1(result);
     result = allocate_handle(OX_BUFFER, 0);
-    check(api->buffer_retain(get_handle(%{buffer:buffer local_value}, OX_BUFFER),
+    check(api->buffer_retain(get_buffer(%{buffer:buffer local_value}),
                              &Handle(result)->pointer));
     CAMLreturn(result);
   |}
-     : buffer_handle value)]
+     : buffer_slot value)]
+;;
+
+let buffer_retain (buffer @ local) =
+  let memory = buffer.handle.memory in
+  let slot = retain_slot buffer in
+  { slot; memory }
 ;;
 
 let buffer_release (buffer @ local) =
-  [%c.alloc
-    {|
-    api->buffer_release(get_handle(%{buffer:buffer local_value}, OX_BUFFER));
-  |}]
+  [%c.alloc {|
+    api->buffer_release(get_buffer(%{buffer:buffer local_value}));
+  |}];
+  buffer.handle.memory <- Null
 ;;
 
 let buffer_reference_count (buffer @ local) =
   [%c.alloc
     ({|
     CAMLreturn(Val_long(api->buffer_reference_count(
-        get_handle(%{buffer:buffer local_value}, OX_BUFFER))));
+        get_buffer(%{buffer:buffer local_value}))));
   |}
      : int value)]
 ;;
 
-let buffer_donated_parameter (buffer @ local) =
+let donated_parameter (slot @ local) =
   [%c.alloc
     ({|
     int parameter;
     check(api->buffer_donated_parameter(
-        get_handle(%{buffer:buffer local_value}, OX_BUFFER), &parameter));
+        get_handle(%{slot:buffer_slot local_value}, OX_BUFFER), &parameter));
     CAMLreturn(Val_long(parameter));
   |}
      : int value)]
 ;;
 
+let buffer_donated_parameter (buffer @ local) = donated_parameter buffer.handle.slot
+
 let buffer_shape (buffer @ local) =
   [%c.alloc
     ({|
     ox_shape shape;
-    check(api->buffer_shape(get_handle(%{buffer:buffer local_value}, OX_BUFFER), &shape));
+    check(api->buffer_shape(get_buffer(%{buffer:buffer local_value}), &shape));
     CAMLreturn(export_shape(&shape));
   |}
      : shape value)]
@@ -199,7 +232,7 @@ let buffer_copy (buffer @ local) array bf16_bits =
   [%c.alloc
     {|
     ox_shape expected, actual;
-    void *b = get_handle(%{buffer:buffer local_value}, OX_BUFFER);
+    void *b = get_buffer(%{buffer:buffer local_value});
     check(api->buffer_shape(b, &expected));
     bigarray_shape(%{array:('a, 'b) host value}, Bool_val(%{bf16_bits:bool value}), &actual);
     if (expected.dtype != actual.dtype || expected.rank != actual.rank ||
@@ -519,7 +552,7 @@ let compile client computation =
      : executable value)]
 ;;
 
-let execute executable (arguments @ local) (mixed @ local) =
+let execute_slots executable (arguments @ local) (mixed @ local) =
   [%c.alloc
     ({|
     CAMLlocal2(result, item);
@@ -531,9 +564,7 @@ let execute executable (arguments @ local) (mixed @ local) =
     result = caml_alloc(outputs, 0);
     for (int i = 0; i < outputs; ++i) Store_field(result, i, Val_unit);
     for (int i = 0; i < outputs; ++i) {
-      ox_shape shape;
-      check(api->executable_output_shape(e, i, &shape));
-      item = allocate_handle(OX_BUFFER, shape_bytes(&shape));
+      item = allocate_handle(OX_BUFFER, 0);
       Store_field(result, i, item);
     }
     ox_argument *args = calloc(inputs ? inputs : 1, sizeof(ox_argument));
@@ -557,5 +588,28 @@ let execute executable (arguments @ local) (mixed @ local) =
     if (status) raise_error(error);
     CAMLreturn(result);
   |}
-     : buffer array value)]
+     : buffer_slot array value)]
+;;
+
+let execute executable (arguments @ local) (mixed @ local) =
+  let slots = execute_slots executable arguments mixed in
+  (* PJRT may decline donation. Only a consumed input transfers its accounting block.
+     [run_donating] and [run_map] release the input slots after this call. *)
+  let donors = Array.create ~len:(List.length mixed) Null in
+  let rec collect i (args @ local) =
+    match args with
+    | [] -> ()
+    | Borrow _ :: rest -> collect (i + 1) rest
+    | Donate b :: rest ->
+      donors.(i) <- b.handle.memory;
+      collect (i + 1) rest
+  in
+  collect 0 mixed;
+  Array.map slots ~f:(fun slot ->
+    let memory =
+      match donated_parameter slot with
+      | -1 -> buffer_memory slot
+      | i -> Or_null.value_exn donors.(i)
+    in
+    { handle = { slot; memory = This memory } })
 ;;
