@@ -89,8 +89,10 @@ let tuple client =
   let param index = Op.parameter b ~index (Shape.create F32 [| 4 |]) in
   let x = param 0
   and y = param 1 in
+  let roots = stack_ [: Op.add y y; Op.neg x :] in
+  reject (fun () -> Computation.tuple_iarray ~aliases:[: alias 0 2 :] roots [@nontail]);
   let computation =
-    Computation.tuple ~aliases:[ alias 1 0; alias 0 1 ] [| Op.add y y; Op.neg x |]
+    Computation.tuple_iarray ~aliases:(stack_ [: alias 1 0; alias 0 1 :]) roots
   in
   let e = Executable.compile client computation in
   match Executable.run_donating e [ Donate (upload client); Donate (upload client) ] with

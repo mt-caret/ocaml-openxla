@@ -527,6 +527,7 @@ let () =
     let client = Client.cpu () in
     vector_add client;
     oxcaml_scalars client;
+    Metadata.run client;
     Indexing.run client;
     Donation.run client;
     Stdlib.print_endline "Bytecode bindings: passed"

@@ -221,7 +221,7 @@ module Op : sig
     val scalar_s64 : Builder.t -> Ox_kernel.i64 -> t
   end
 
-  val shape : t -> Shape.t
+  val shape : t @ local -> Shape.t
   val add : t -> t -> t
   val sub : t -> t -> t
   val mul : t -> t -> t
@@ -297,6 +297,9 @@ module Op : sig
   (** Join one or more tensors along [axis]. Element types and all other dimensions must
       match. Negative axes count from the end. *)
   val concatenate : t array -> axis:int -> t
+
+  (** As [concatenate], borrowing the immutable operand array for this call. *)
+  val concatenate_iarray : t iarray @ local -> axis:int -> t
 
   val reshape : t -> int array -> t
 
@@ -389,6 +392,10 @@ module Computation : sig @@ portable
       again. Aliases default to the empty list and require separate permission at
       execution time. *)
   val tuple : ?aliases:alias list -> Op.t array -> t
+
+  (** As [tuple], borrowing the immutable roots and aliases for this call. Both arrays may
+      be stack allocated. *)
+  val tuple_iarray : ?aliases:alias iarray @ local -> Op.t iarray @ local -> t
 
   (** Unoptimized HLO for inspecting the computation before compilation. *)
   val to_hlo_text : t -> string

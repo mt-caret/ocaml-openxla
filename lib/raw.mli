@@ -58,8 +58,8 @@ val transpose : op -> int iarray @ local -> op
 val reduce : int -> op -> int iarray @ local -> op
 val broadcast : op -> int iarray @ local -> int iarray @ local -> op
 val convert : op -> int -> op
-val op_shape : op -> shape
-val computation : op array @ local -> bool -> alias array -> computation
+val op_shape : op @ local -> shape
+val computation : op iarray @ local -> bool -> alias iarray @ local -> computation
 val hlo_text : computation -> string
 val compile : client -> computation -> executable
 val execute : executable -> buffer iarray @ local -> argument list @ local -> buffer array

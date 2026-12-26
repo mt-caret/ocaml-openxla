@@ -300,7 +300,7 @@ module Op = struct
   let scalar_s32 builder (x @ local) = Unboxed.scalar_s32 builder (I32.unbox x)
   let scalar_s64 builder (x @ local) = Unboxed.scalar_s64 builder (I64.unbox x)
   let scalar_pred = Raw.scalar_pred
-  let shape op = Shape.of_raw (Raw.op_shape op)
+  let shape (op @ local) = Shape.of_raw (Raw.op_shape op)
   let add = Raw.binary 0
   let sub = Raw.binary 1
   let mul = Raw.binary 2
@@ -416,8 +416,7 @@ module Op = struct
     Raw.index_add op axis indices updates
   ;;
 
-  let concatenate operands ~axis =
-    let operands = Iarray.of_array operands in
+  let concatenate_iarray (operands @ local) ~axis =
     if Iarray.length operands = 0
     then invalid_arg "Openxla.Op.concatenate: expected at least one operand";
     let first = shape (Iarray.get operands 0) in
@@ -441,11 +440,14 @@ module Op = struct
       size := !size + length
     done;
     let dims =
-      Iarray.init rank ~f:(fun i -> if i = axis then !size else Shape.dim first i)
+      Iarray.Local.init_with_globals rank ~f:(fun i ->
+        if i = axis then !size else Shape.dim first i)
     in
     ignore (check_dims (Shape.element_type first) dims);
     Raw.concatenate operands axis
   ;;
+
+  let concatenate operands ~axis = concatenate_iarray (Iarray.of_array operands) ~axis
 
   let reshape_iarray op (dims @ local) =
     ignore (check_dims (Shape.element_type (shape op)) dims);
@@ -660,12 +662,18 @@ module Computation = struct
   let to_hlo_text = Raw.hlo_text
 
   let build ?(aliases = []) root =
-    Raw.computation (stack_ [| root |]) false (Array.of_list aliases) [@nontail]
+    Raw.computation (stack_ [: root :]) false (Iarray.Local.of_list aliases) [@nontail]
+  ;;
+
+  let tuple_iarray ?(aliases @ local = [::]) (roots @ local) =
+    if Iarray.is_empty roots then invalid_arg "Openxla: empty output tuple";
+    Raw.computation roots true aliases
   ;;
 
   let tuple ?(aliases = []) roots =
-    if Array.length roots = 0 then invalid_arg "Openxla: empty output tuple";
-    Raw.computation roots true (Array.of_list aliases)
+    tuple_iarray
+      ~aliases:(Iarray.Local.of_list aliases)
+      (Iarray.of_array roots) [@nontail]
   ;;
 end
 

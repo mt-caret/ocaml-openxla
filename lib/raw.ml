@@ -494,22 +494,22 @@ let convert operand dtype =
      : op value)]
 ;;
 
-let op_shape operand =
+let op_shape (operand @ local) =
   [%c.alloc
     ({|
     ox_shape shape;
-    check(api->op_shape(OP(%{operand:op value}), &shape));
+    check(api->op_shape(OP(%{operand:op local_value}), &shape));
     CAMLreturn(export_shape(&shape));
   |}
      : shape value)]
 ;;
 
-let computation (roots @ local) tuple aliases =
+let computation (roots @ local) tuple (aliases @ local) =
   [%c.alloc
     ({|
     CAMLlocal1(result);
-    mlsize_t count = Wosize_val(%{roots:op array local_value});
-    mlsize_t pairs = Wosize_val(%{aliases:alias array value});
+    mlsize_t count = Wosize_val(%{roots:op iarray local_value});
+    mlsize_t pairs = Wosize_val(%{aliases:alias iarray local_value});
     if (count < 1 || count > INT_MAX) caml_invalid_argument("Openxla: invalid root count");
     if (pairs > count) caml_invalid_argument("Openxla: more aliases than outputs");
     result = allocate_handle(OX_COMPUTATION, 1024 * 1024);
