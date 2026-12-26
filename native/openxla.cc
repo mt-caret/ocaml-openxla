@@ -404,6 +404,7 @@ int Unary(int operation, void* operand, void** out) {
       case OX_RSQRT: value = xla::Rsqrt(a.value); break;
       case OX_ERF: value = xla::Erf(a.value); break;
       case OX_ZEROS_LIKE: value = xla::ZerosLike(a.value); break;
+      case OX_OPTIMIZATION_BARRIER: value = xla::OptimizationBarrier(a.value); break;
       case OX_ONES_LIKE: value = xla::FullLike(a.value, 1); break;
       default: return Invalid("Unknown unary operation");
     }
@@ -634,6 +635,104 @@ int ComputationBuild(void* const* roots, int count, int tuple,
     return absl::OkStatus();
   });
 }
+// XLA control flow takes one operand per branch. Adapt the existing flat
+// computations by unpacking one tuple parameter and calling them unmodified.
+struct Wrapped {
+  xla::XlaComputation callee;
+  xla::Shape input;
+  xla::Shape output;
+  std::vector<xla::XlaOp> operands;
+};
+
+absl::StatusOr<Wrapped> Wrap(const BuilderRef& builder, const char* name,
+                             const ox_branch& branch) {
+  const auto* computation = static_cast<Computation*>(branch.computation);
+  if (!computation->aliases.empty()) return Invalid("Only top-level computations can alias outputs");
+  TRY(shape, computation->value.GetProgramShape());
+  if (shape.parameters_size() != branch.count)
+    return Invalid("Control-flow argument count does not match the parameter count");
+  std::vector<xla::XlaOp> operands;
+  std::vector<xla::Shape> types;
+  for (int i = 0; i < branch.count; ++i) {
+    auto& operand = *static_cast<Op*>(branch.operands[i]);
+    if (operand.builder != builder) return Invalid("Control-flow operands belong to different builders");
+    TRY(actual, builder->value.GetShape(operand.value));
+    if (!xla::ShapeUtil::Compatible(shape.parameters(i), actual))
+      return Invalid("Control-flow operand shape differs from its parameter");
+    operands.push_back(operand.value);
+    types.push_back(std::move(actual));
+  }
+  auto input = xla::ShapeUtil::MakeTupleShape(types);
+  xla::XlaBuilder wrapper(name);
+  auto tuple = xla::Parameter(&wrapper, 0, input, "args");
+  std::vector<xla::XlaOp> args;
+  for (int i = 0; i < branch.count; ++i) args.push_back(xla::GetTupleElement(tuple, i));
+  TRY(callee, wrapper.Build(xla::Call(&wrapper, computation->value, args)));
+  return Wrapped{std::move(callee), std::move(input), shape.result(), std::move(operands)};
+}
+
+absl::Status Unpack(const BuilderRef& builder, xla::XlaOp tuple, int count, void** out) {
+  TRY(shape, builder->value.GetShape(tuple));
+  if (!shape.IsTuple() || shape.tuple_shapes_size() != count)
+    return Invalid("Expected tuple results from control flow");
+  std::vector<std::unique_ptr<Op>> results;
+  for (int i = 0; i < count; ++i) {
+    auto item = xla::GetTupleElement(tuple, i);
+    TRY(item_shape, builder->value.GetShape(item));
+    ox_shape checked;
+    CHECK_STATUS(ExportShape(item_shape, &checked));
+    results.emplace_back(new Op{builder, item});
+  }
+  for (int i = 0; i < count; ++i) out[i] = results[i].release();
+  return absl::OkStatus();
+}
+
+int WhileLoop(void* condition, const ox_branch* body, void** out) {
+  return Guard([&]() -> absl::Status {
+    if (body->count < 1) return Invalid("A loop needs at least one initial value");
+    const auto& b = static_cast<Op*>(body->operands[0])->builder;
+    CHECK_STATUS(Active(b));
+    ox_branch cond{condition, body->operands, body->count};
+    TRY(test, Wrap(b, "condition", cond));
+    if (!xla::ShapeUtil::IsScalarWithElementType(test.output, xla::PRED))
+      return Invalid("While condition must return one scalar predicate");
+    TRY(step, Wrap(b, "body", *body));
+    if (!xla::ShapeUtil::Compatible(step.input, step.output))
+      return Invalid("While body must return a tuple matching the initial values");
+    auto init = xla::Tuple(&b->value, step.operands);
+    return Unpack(b, xla::While(test.callee, step.callee, init), body->count, out);
+  });
+}
+
+int TupleSize(void* computation, int* out) {
+  return Guard([&]() -> absl::Status {
+    TRY(shape, static_cast<Computation*>(computation)->value.GetProgramShape());
+    if (!shape.result().IsTuple()) return Invalid("Expected tuple outputs from a branch");
+    *out = shape.result().tuple_shapes_size();
+    return absl::OkStatus();
+  });
+}
+
+int Conditional(void* predicate, const ox_branch* on_true, const ox_branch* on_false,
+                int count, void** out) {
+  return Guard([&]() -> absl::Status {
+    auto& p = *static_cast<Op*>(predicate);
+    const auto& b = p.builder;
+    CHECK_STATUS(Active(b));
+    TRY(shape, b->value.GetShape(p.value));
+    if (!xla::ShapeUtil::IsScalarWithElementType(shape, xla::PRED))
+      return Invalid("Conditional needs a scalar predicate");
+    TRY(yes, Wrap(b, "on_true", *on_true));
+    TRY(no, Wrap(b, "on_false", *on_false));
+    if (!yes.output.IsTuple() || yes.output.tuple_shapes_size() != count ||
+        !xla::ShapeUtil::Compatible(yes.output, no.output))
+      return Invalid("Conditional branches must return matching tuples");
+    auto lhs = xla::Tuple(&b->value, yes.operands);
+    auto rhs = xla::Tuple(&b->value, no.operands);
+    return Unpack(b, xla::Conditional(p.value, lhs, yes.callee, rhs, no.callee), count, out);
+  });
+}
+
 int HloText(void* computation, const char** out) {
   return Guard([&]() -> absl::Status {
     auto* c = static_cast<Computation*>(computation);
@@ -730,9 +829,18 @@ const ox_api api = {
     BufferDonatedParameter, BufferShape, BufferCopy, BuilderCreate, Parameter, Constant,
     Binary, Unary, Select, Slice, Gather, IndexAdd, Concatenate, Reshape, Transpose,
     Broadcast, Reduce, Convert, OpShape,
-    ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute};
+    ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute,
+    WhileLoop, TupleSize, Conditional};
+
+// ABI 6 and 7 share the complete original prefix. Old bindings check its exact size.
+const ox_api legacy_api = [] {
+  ox_api legacy = api;
+  legacy.size = offsetof(ox_api, while_loop);
+  return legacy;
+}();
 }  // namespace
 
 extern "C" const ox_api* ocaml_openxla_get_api(int version) {
+  if (version == 6) return &legacy_api;
   return version == OX_ABI_VERSION ? &api : nullptr;
 }

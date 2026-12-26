@@ -266,6 +266,9 @@ module Op : sig
   val zeros_like : t -> t
   val ones_like : t -> t
 
+  (** Identity in the graph. Prevents XLA from optimizing across this operation. *)
+  val optimization_barrier : t -> t
+
   (** Select a static half-open interval on each axis, taking every [stride]th element
       starting at [start]. Each axis requires [0 <= start <= limit <= size] and a positive
       stride (default one). *)
@@ -385,6 +388,21 @@ module Computation : sig @@ portable
   (** As [tuple], borrowing the immutable roots and aliases for this call. Both arrays may
       be stack allocated. *)
   val tuple_iarray : ?aliases:alias iarray @ local -> Op.t iarray @ local -> t
+
+  (** Repeat [body] while [condition] holds. Both computations take the state arrays as
+      separate parameters in order. Build [condition] with [build] and a scalar predicate,
+      and [body] with [tuple] matching the nonempty [init] exactly. Nested computations
+      cannot have donation aliases. *)
+  val while_loop : init:Op.t iarray @ local -> condition:t -> body:t -> Op.t iarray
+
+  (** Choose one computation using a scalar predicate. Both branches must return matching
+      tuples without donation aliases. Each receives its own operand list as separate
+      parameters, which may be empty. *)
+  val conditional
+    :  predicate:Op.t
+    -> on_true:t * Op.t iarray @ local
+    -> on_false:t * Op.t iarray @ local
+    -> Op.t iarray
 
   (** Unoptimized HLO for inspecting the computation before compilation. *)
   val to_hlo_text : t -> string

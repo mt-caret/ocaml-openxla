@@ -321,6 +321,7 @@ module Op = struct
   let erf = Raw.unary 12
   let zeros_like = Raw.unary 13
   let ones_like = Raw.unary 14
+  let optimization_barrier = Raw.unary 15
 
   let sigmoid x =
     (match Shape.element_type (shape x) with
@@ -647,6 +648,15 @@ module Computation = struct
     }
 
   let to_hlo_text = Raw.hlo_text
+  let while_loop ~(init @ local) ~condition ~body = Raw.while_loop condition body init
+
+  let conditional
+    ~predicate
+    ~on_true:((yes, left) @ local)
+    ~on_false:((no, right) @ local)
+    =
+    Raw.conditional predicate yes left no right
+  ;;
 
   let build ?(aliases = []) root =
     Raw.computation (stack_ [: root :]) false (Iarray.Local.of_list aliases) [@nontail]

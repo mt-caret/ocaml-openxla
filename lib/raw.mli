@@ -61,6 +61,21 @@ val broadcast : op -> int iarray @ local -> int iarray @ local -> op
 val convert : op -> int -> op
 val op_shape : op @ local -> shape
 val computation : op iarray @ local -> bool -> alias iarray @ local -> computation
+
+val while_loop
+  :  computation @ local
+  -> computation @ local
+  -> op iarray @ local
+  -> op iarray
+
+val conditional
+  :  op
+  -> computation @ local
+  -> op iarray @ local
+  -> computation @ local
+  -> op iarray @ local
+  -> op iarray
+
 val hlo_text : computation -> string
 val compile : client -> computation -> executable
 val execute : executable -> buffer iarray @ local -> argument list @ local -> buffer array
