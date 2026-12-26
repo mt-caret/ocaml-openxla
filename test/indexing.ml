@@ -40,7 +40,7 @@ let run client =
   reject (fun () -> Op.index_select x ~axis:3 ~indices);
   reject (fun () -> Op.index_select x ~axis:(-4) ~indices);
   reject (fun () -> Op.index_select empty ~axis:1 ~indices);
-  reject (fun () -> Op.index_select x ~axis:0 ~indices:(Op.scalar_s32 builder 0l));
+  reject (fun () -> Op.index_select x ~axis:0 ~indices:(Op.scalar_s32 builder #0l));
   reject (fun () -> Op.index_select x ~axis:0 ~indices:(Op.convert indices F32));
   let other = Op.constant (Builder.create "other") (vector int32 [| 1l |]) in
   reject (fun () -> Op.index_select x ~axis:0 ~indices:other);

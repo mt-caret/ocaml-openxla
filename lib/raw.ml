@@ -1,4 +1,5 @@
 open! Base
+open! Ox_kernel
 
 (* [%c.alloc] roots the interpolated OCaml arguments until CAMLreturn. Numeric scalar
    inputs have separate native and bytecode entry points below. *)
@@ -341,28 +342,28 @@ static value axis_op(int (*field)(void *, int, const int64_t *, void **),
    entry points explicitly to keep bytecode support. *)
 external scalar_f32
   :  builder
-  -> (Ox_kernel.f32[@unboxed])
+  -> f32
   -> op
   @@ portable
   = "caml_openxla_scalar_f32_bytecode" "caml_openxla_scalar_f32"
 
 external scalar_f64
   :  builder
-  -> (Ox_kernel.f64[@unboxed])
+  -> f64
   -> op
   @@ portable
   = "caml_openxla_scalar_f64_bytecode" "caml_openxla_scalar_f64"
 
 external scalar_s32
   :  builder
-  -> (Ox_kernel.i32[@unboxed])
+  -> i32
   -> op
   @@ portable
   = "caml_openxla_scalar_s32_bytecode" "caml_openxla_scalar_s32"
 
 external scalar_s64
   :  builder
-  -> (Ox_kernel.i64[@unboxed])
+  -> i64
   -> op
   @@ portable
   = "caml_openxla_scalar_s64_bytecode" "caml_openxla_scalar_s64"

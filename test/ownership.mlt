@@ -279,12 +279,12 @@ let send_buffer (b : Buffer.t) =
 
 let send_builder (b : Builder.t) =
   (Domain.Safe.spawn [@alert "-unstable-do_not_spawn_domains"])
-    (fun () -> ignore (Op.scalar_f32 b 1.))
+    (fun () -> ignore (Op.scalar_f32 b #1.0s))
 [%%expect {|
 Line _, characters _-_:
 Error: The value Op.scalar_f32 is nonportable
        but is expected to be portable
-         because it is used inside the function at file "ownership.mlt", line 3, characters 4-43
+         because it is used inside the function at file "ownership.mlt", line 3, characters 4-46
          which is expected to be portable.
 |}]
 

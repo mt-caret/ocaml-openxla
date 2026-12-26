@@ -13,6 +13,7 @@
     for completion. Input donation is opt-in. *)
 
 open! Base
+open! Ox_kernel
 
 (** An error reported by the native backend or its loader. Invalid OCaml arguments may
     also raise [Invalid_argument]. A native graph-construction error may leave the builder
@@ -200,27 +201,15 @@ module Op : sig
     -> (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t @ local
     -> t
 
+  (** Numeric constants take unboxed Ox values, e.g. [scalar_f32 builder #1.25s]. Native
+      code passes the number directly to C. Constructing the operation still allocates its
+      handle. *)
+  val scalar_f32 : Builder.t -> f32 -> t
+
+  val scalar_f64 : Builder.t -> f64 -> t
+  val scalar_s32 : Builder.t -> i32 -> t
+  val scalar_s64 : Builder.t -> i64 -> t
   val scalar_pred : Builder.t -> bool -> t
-
-  (** Create an F32 constant directly from an OxCaml [float32], e.g. [1.25s]. *)
-  val scalar_float32 : Builder.t -> float32 @ local -> t
-
-  (** Convert a [float] to F32, rounding to single precision. *)
-  val scalar_f32 : Builder.t -> float @ local -> t
-
-  val scalar_f64 : Builder.t -> float @ local -> t
-  val scalar_s32 : Builder.t -> int32 @ local -> t
-  val scalar_s64 : Builder.t -> int64 @ local -> t
-
-  (** Scalar constants from unboxed Ox values. Native code passes the number directly
-      to C. Constructing the operation still allocates its handle. *)
-  module Unboxed : sig
-    val scalar_f32 : Builder.t -> Ox_kernel.f32 -> t
-    val scalar_f64 : Builder.t -> Ox_kernel.f64 -> t
-    val scalar_s32 : Builder.t -> Ox_kernel.i32 -> t
-    val scalar_s64 : Builder.t -> Ox_kernel.i64 -> t
-  end
-
   val shape : t @ local -> Shape.t
   val add : t -> t -> t
   val sub : t -> t -> t

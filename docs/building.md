@@ -232,12 +232,17 @@ buffers from an enclosing scope or the caller untouched.
 The private [C interface](../native/openxla.h) separates the OCaml stubs
 from [the XLA C++ adapter](../native/openxla.cc).
 
-For an F32 constant, use `Op.scalar_float32 builder 1.25s` with an OxCaml
-`float32`, or `Op.scalar_f32 builder 1.25` to round a `float` to F32.
-`Op.Unboxed` accepts unboxed F32, F64, S32 and S64 values directly, as in
-`Op.Unboxed.scalar_f32 builder #1.25s`. These constructors use `ox.kernel`
-and paired C entry points. Native code passes the number unboxed, while
-the bytecode stub unpacks it. Both allocate an operation handle.
+Numeric scalar constructors take unboxed Ox values. Use
+`Op.scalar_f32 builder #1.25s`, `Op.scalar_f64 builder #1.25`,
+`Op.scalar_s32 builder #42l` or `Op.scalar_s64 builder #42L`.
+For an existing boxed `float32`, pass `F32.unbox x`. To round an unboxed
+double to single precision, pass `F32.of_f64 x`.
+
+The bindings use `ox.kernel` for these types. Loading the full `ox`
+library in the bytecode toplevel initializes `Native_witness`, which
+requires a 64-bit native executable. Each scalar constructor has two C
+entry points. Native code passes the number directly and the bytecode
+stub unpacks it. Both allocate an operation handle.
 
 Buffers and executables retain their client. Each operation retains its
 builder. Use a fresh builder for each computation, and avoid concurrent

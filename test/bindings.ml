@@ -105,10 +105,10 @@ let broadcasts_and_unary client =
   let builder = Builder.create "broadcast" in
   let x = Op.parameter builder ~index:0 (Shape.create Element_type.F32 [| 3 |]) in
   let broad = Op.broadcast_in_dim x ~dims:[| 2; 3 |] ~axes:[| 1 |] in
-  let scalar = Op.scalar_f32 builder 2. in
+  let scalar = Op.scalar_f32 builder #2.0s in
   let arithmetic = Op.div (Op.sub (Op.mul broad scalar) scalar) scalar in
   let magnitude = Op.abs (Op.neg x) in
-  let clipped = Op.min (Op.max x scalar) (Op.scalar_f32 builder 3.) in
+  let clipped = Op.min (Op.max x scalar) (Op.scalar_f32 builder #3.0s) in
   let identity = Op.log (Op.exp x) in
   let square_root = Op.sqrt x in
   let tanh = Op.tanh x in
@@ -136,12 +136,10 @@ let oxcaml_scalars client =
   let b = Builder.create "oxcaml_scalars" in
   let computation =
     Computation.tuple
-      [| Op.scalar_float32 b 1.0000001s
-       ; Op.scalar_f32 b 16_777_217.
-       ; Op.Unboxed.scalar_f32 b #1.25s
-       ; Op.Unboxed.scalar_f64 b #1.0000000000000002
-       ; Op.Unboxed.scalar_s32 b #2147483647l
-       ; Op.Unboxed.scalar_s64 b #9007199254740993L
+      [| Op.scalar_f32 b #1.0000001s
+       ; Op.scalar_f64 b #1.0000000000000002
+       ; Op.scalar_s32 b #2147483647l
+       ; Op.scalar_s64 b #9007199254740993L
       |]
   in
   let executable = Executable.compile client computation in
@@ -150,22 +148,20 @@ let oxcaml_scalars client =
     let get kind i =
       Genarray.get (Buffer.to_bigarray (Iarray.get outputs i) ~kind) [||]
     in
-    (* The next representable F32 above one, and the first integer that rounds down. *)
+    (* Test the next representable floats above one, and an integer beyond 2^53. *)
     [%test_eq: float] (get float32 0) 1.00000011920928955078125;
-    [%test_eq: float] (get float32 1) 16_777_216.;
-    [%test_eq: float] (get float32 2) 1.25;
-    [%test_eq: float] (get float64 3) 1.0000000000000002;
-    [%test_eq: int32] (get int32 4) Int32.max_value;
-    [%test_eq: int64] (get int64 5) 9007199254740993L)
+    [%test_eq: float] (get float64 1) 1.0000000000000002;
+    [%test_eq: int32] (get int32 2) Int32.max_value;
+    [%test_eq: int64] (get int64 3) 9007199254740993L)
 ;;
 
 let integers_and_scalars client =
   let builder = Builder.create "integers" in
   let x = Op.parameter builder ~index:0 (Shape.create Element_type.S32 [| 2 |]) in
-  let doubled = Op.mul x (Op.scalar_s32 builder 2l) in
+  let doubled = Op.mul x (Op.scalar_s32 builder #2l) in
   let converted = Op.convert doubled Element_type.F64 in
-  let exact = Op.scalar_s64 builder 9007199254740993L in
-  let scalar = Op.scalar_f64 builder 1.25 in
+  let exact = Op.scalar_s64 builder #9007199254740993L in
+  let scalar = Op.scalar_f64 builder #1.25 in
   let executable =
     Executable.compile client (Computation.tuple [| doubled; converted; exact; scalar |])
   in
@@ -328,7 +324,7 @@ let math client =
        ; Op.log1p x
        ; Op.rsqrt x
        ; Op.erf x
-       ; Op.pow x (Op.scalar_f32 builder 2.)
+       ; Op.pow x (Op.scalar_f32 builder #2.0s)
       |]
   in
   let values = [| 0.25; 1.; 2. |] in
@@ -402,12 +398,12 @@ let invalid_graphs () =
   expect_error (fun () -> ignore (Builder.create "bad\000name"));
   let a = Builder.create "a"
   and b = Builder.create "b" in
-  let x = Op.scalar_f32 a 1.
-  and y = Op.scalar_f32 b 2. in
+  let x = Op.scalar_f32 a #1.0s
+  and y = Op.scalar_f32 b #2.0s in
   expect_error (fun () -> ignore (Op.add x y));
   expect_error (fun () ->
     ignore (Op.select ~mask:(Op.scalar_pred a false) ~on_true:x ~on_false:y));
-  expect_error (fun () -> ignore (Op.sigmoid (Op.scalar_s32 a 1l)));
+  expect_error (fun () -> ignore (Op.sigmoid (Op.scalar_s32 a #1l)));
   expect_error (fun () -> ignore (Op.reduce_sum (Op.scalar_pred a true) ~axes:[||]));
   expect_error (fun () -> ignore (Computation.tuple [| x; y |]));
   expect_error (fun () -> ignore (Computation.tuple [||]));
