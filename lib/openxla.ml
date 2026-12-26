@@ -1,4 +1,5 @@
 open! Base
+open! Ox_kernel
 open Bigarray
 
 exception Error of string
@@ -281,10 +282,23 @@ module Op = struct
 
   let constant builder (array @ local) = Raw.constant builder array false
   let constant_bf16_bits builder (array @ local) = Raw.constant builder array true
-  let scalar_f32 = Raw.scalar_f32
-  let scalar_f64 = Raw.scalar_f64
-  let scalar_s32 = Raw.scalar_s32
-  let scalar_s64 = Raw.scalar_s64
+
+  module Unboxed = struct
+    let scalar_f32 = Raw.scalar_f32
+    let scalar_f64 = Raw.scalar_f64
+    let scalar_s32 = Raw.scalar_s32
+    let scalar_s64 = Raw.scalar_s64
+  end
+
+  let scalar_float32 builder (x @ local) = Unboxed.scalar_f32 builder (F32.unbox x)
+
+  let scalar_f32 builder (x @ local) =
+    Unboxed.scalar_f32 builder (F32.of_f64 (F64.unbox x))
+  ;;
+
+  let scalar_f64 builder (x @ local) = Unboxed.scalar_f64 builder (F64.unbox x)
+  let scalar_s32 builder (x @ local) = Unboxed.scalar_s32 builder (I32.unbox x)
+  let scalar_s64 builder (x @ local) = Unboxed.scalar_s64 builder (I64.unbox x)
   let scalar_pred = Raw.scalar_pred
   let shape op = Shape.of_raw (Raw.op_shape op)
   let add = Raw.binary 0

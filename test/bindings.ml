@@ -132,6 +132,33 @@ let broadcasts_and_unary client =
   check32 result.(5) [| Float.tanh 1.; Float.tanh 2.; Float.tanh 4. |]
 ;;
 
+let oxcaml_scalars client =
+  let b = Builder.create "oxcaml_scalars" in
+  let computation =
+    Computation.tuple
+      [| Op.scalar_float32 b 1.0000001s
+       ; Op.scalar_f32 b 16_777_217.
+       ; Op.Unboxed.scalar_f32 b #1.25s
+       ; Op.Unboxed.scalar_f64 b #1.0000000000000002
+       ; Op.Unboxed.scalar_s32 b #2147483647l
+       ; Op.Unboxed.scalar_s64 b #9007199254740993L
+      |]
+  in
+  let executable = Executable.compile client computation in
+  Buffer.with_scope (fun scope ->
+    let outputs = Executable.run_in scope executable [::] in
+    let get kind i =
+      Genarray.get (Buffer.to_bigarray (Iarray.get outputs i) ~kind) [||]
+    in
+    (* The next representable F32 above one, and the first integer that rounds down. *)
+    [%test_eq: float] (get float32 0) 1.00000011920928955078125;
+    [%test_eq: float] (get float32 1) 16_777_216.;
+    [%test_eq: float] (get float32 2) 1.25;
+    [%test_eq: float] (get float64 3) 1.0000000000000002;
+    [%test_eq: int32] (get int32 4) Int32.max_value;
+    [%test_eq: int64] (get int64 5) 9007199254740993L)
+;;
+
 let integers_and_scalars client =
   let builder = Builder.create "integers" in
   let x = Op.parameter builder ~index:0 (Shape.create Element_type.S32 [| 2 |]) in
@@ -499,6 +526,7 @@ let () =
   | "--bytecode-smoke" ->
     let client = Client.cpu () in
     vector_add client;
+    oxcaml_scalars client;
     Indexing.run client;
     Donation.run client;
     Stdlib.print_endline "Bytecode bindings: passed"
@@ -529,6 +557,7 @@ let () =
       ; ("buffer donation and copy protection", fun () -> Donation.run client)
       ; ("concurrent domains and release", fun () -> Domains.run client)
       ; ("broadcasts and arithmetic", fun () -> broadcasts_and_unary client)
+      ; ("OxCaml scalar constants", fun () -> oxcaml_scalars client)
       ; ("integer precision and scalars", fun () -> integers_and_scalars client)
       ; ("constants and empty tensors", fun () -> constant_and_empty client)
       ; ("comparisons, predicates and selection", fun () -> predicates client)

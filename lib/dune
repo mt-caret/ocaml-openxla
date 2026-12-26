@@ -8,7 +8,7 @@
     openxla)
    ((pps ppx_jane ppx_openxla)
     raw)))
- (libraries base bigarray)
+ (libraries base bigarray ox.kernel)
  (foreign_stubs
   (language c)
   (names raw_stubs)

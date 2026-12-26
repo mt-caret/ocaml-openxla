@@ -1,4 +1,5 @@
 #require "base";;
+#require "ox.kernel";;
 #directory "../lib";;
 #load "../lib/openxla.cma";;
 #reset_line_numbers_after_expect true;;

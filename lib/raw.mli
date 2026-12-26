@@ -1,6 +1,6 @@
 @@ portable
 
-(** Private, boxed C primitives. [Openxla] manages ownership of the returned handles. *)
+(** Private C primitives. [Openxla] manages ownership of the returned handles. *)
 
 open! Base
 
@@ -41,10 +41,10 @@ val buffer_copy : buffer @ local -> ('a, 'b) host -> bool -> unit
 val builder : string -> builder
 val parameter : builder -> int -> int iarray @ local -> int -> string -> op
 val constant : builder -> ('a, 'b) host @ local -> bool -> op
-val scalar_f32 : builder -> float @ local -> op
-val scalar_f64 : builder -> float @ local -> op
-val scalar_s32 : builder -> int32 @ local -> op
-val scalar_s64 : builder -> int64 @ local -> op
+val scalar_f32 : builder -> Ox_kernel.f32 -> op
+val scalar_f64 : builder -> Ox_kernel.f64 -> op
+val scalar_s32 : builder -> Ox_kernel.i32 -> op
+val scalar_s64 : builder -> Ox_kernel.i64 -> op
 val scalar_pred : builder -> bool -> op
 val binary : int -> op -> op -> op
 val unary : int -> op -> op

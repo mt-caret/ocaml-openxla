@@ -24,6 +24,7 @@
   oxcaml
   base
   dune
+  ox
   ppx_c_bindings
   ppx_jane
   ppxlib

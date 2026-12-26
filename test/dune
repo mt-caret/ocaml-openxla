@@ -12,7 +12,7 @@
  (modes byte exe)
  ; Prefer this checkout's generated C symbols over any installed stubs.
  (ocamlc_flags :standard -I lib)
- (libraries base openxla bigarray threads)
+ (libraries base openxla bigarray ox.kernel threads)
  (preprocess
   (pps ppx_jane)))
 
@@ -58,6 +58,7 @@
  (deps
   ownership.mlt
   %{lib:base:base.cmi}
+  %{lib:ox.kernel:ox_kernel.cmi}
   openxla.cmi
   ../lib/openxla.cma
   ../lib/dllopenxla_stubs.so)
