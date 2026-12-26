@@ -6,7 +6,9 @@ from the source pinned in [vendor/openxla](vendor/openxla).
 
 The [API](lib/openxla.mli) covers arithmetic, comparisons, masking, batched
 matrix products, slicing, index selection, reshaping, broadcasting,
-transposition, reductions, softmax, and conversions.
+transposition, reductions, softmax, conversions, optimization barriers,
+and [loops and conditionals](test/control_flow.ml). `Op.matmul_f32` accepts
+bfloat16 matrices or vectors and keeps the result in float32.
 It supports predicates, signed and unsigned 8- and 16-bit integers, signed
 32- and 64-bit integers, float16, bfloat16, float32, and float64.
 
