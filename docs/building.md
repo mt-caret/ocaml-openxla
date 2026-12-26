@@ -124,7 +124,12 @@ plugin stay loaded until process exit.
 Build the OCaml library and the native adapter from the same revision.
 After an ABI change, rebuild both and restart any processes that loaded the
 old library. The loader rejects an incompatible adapter before running a
-computation. See the [opam release plan](opam-release.md) for packaging.
+computation. Adapter ABI 7 supports ABI 6 callers. With an ABI 6 adapter
+the bindings can still run existing operations, but loops, conditionals,
+dynamic slice updates, optimization barriers and BF16 matrix products
+with F32 outputs raise `Openxla.Error` until you upgrade the adapter.
+
+See the [opam release plan](opam-release.md) for packaging.
 
 ## Buffer lifetimes
 
