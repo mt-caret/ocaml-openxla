@@ -99,6 +99,8 @@ typedef struct {
   int (*tuple_size)(void *computation, int *out);
   int (*conditional)(void *predicate, const ox_branch *on_true, const ox_branch *on_false,
                      int count, void **outputs);
+  int (*dynamic_update_slice)(void *operand, void *update, void *const *starts,
+                              int count, void **out);
 } ox_api;
 
 #ifdef __cplusplus

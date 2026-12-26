@@ -371,6 +371,10 @@ module Op = struct
     axis
   ;;
 
+  let dynamic_update_slice operand ~update ~(starts @ local) =
+    Raw.dynamic_update_slice operand update starts
+  ;;
+
   let indexed_shape input ~axis ~indices =
     let index_shape = shape indices in
     (match Shape.rank index_shape, Shape.element_type index_shape with

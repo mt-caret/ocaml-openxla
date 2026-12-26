@@ -442,6 +442,35 @@ int Slice(void* operand, int rank, const int64_t* starts, const int64_t* limits,
     return SaveOp(a.builder, xla::Slice(a.value, {starts, n}, {limits, n}, {strides, n}), out);
   });
 }
+int DynamicUpdateSlice(void* operand, void* update, void* const* starts, int count,
+                       void** out) {
+  return Guard([&]() -> absl::Status {
+    auto& x = *static_cast<Op*>(operand);
+    auto& patch = *static_cast<Op*>(update);
+    if (x.builder != patch.builder) return Invalid("Slice update belongs to another builder");
+    CHECK_STATUS(Active(x.builder));
+    TRY(shape, x.builder->value.GetShape(x.value));
+    TRY(region, x.builder->value.GetShape(patch.value));
+    if (shape.element_type() != region.element_type() ||
+        shape.dimensions().size() != region.dimensions().size() ||
+        static_cast<int>(shape.dimensions().size()) != count)
+      return Invalid("Slice update must match the operand type and rank with one start per axis");
+    std::vector<xla::XlaOp> indices;
+    xla::PrimitiveType type = xla::PRIMITIVE_TYPE_INVALID;
+    for (int i = 0; i < count; ++i) {
+      if (region.dimensions(i) > shape.dimensions(i)) return Invalid("Slice update is too large");
+      auto& index = *static_cast<Op*>(starts[i]);
+      if (index.builder != x.builder) return Invalid("Slice start belongs to another builder");
+      TRY(s, x.builder->value.GetShape(index.value));
+      if (i == 0) type = s.element_type();
+      if (!xla::ShapeUtil::IsScalarWithElementType(s, type) ||
+          (type != xla::S8 && type != xla::S16 && type != xla::S32 && type != xla::S64))
+        return Invalid("Slice starts must be scalar integers of one signed type");
+      indices.push_back(index.value);
+    }
+    return SaveOp(x.builder, xla::DynamicUpdateSlice(x.value, patch.value, indices), out);
+  });
+}
 int Gather(void* operand, int axis, void* indices, void** out) {
   return Guard([&]() -> absl::Status {
     auto& a = *static_cast<Op*>(operand);
@@ -841,7 +870,7 @@ const ox_api api = {
     Binary, Unary, Select, Slice, Gather, IndexAdd, Concatenate, Reshape, Transpose,
     Broadcast, Reduce, Convert, OpShape,
     ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute,
-    WhileLoop, TupleSize, Conditional};
+    WhileLoop, TupleSize, Conditional, DynamicUpdateSlice};
 
 // ABI 6 and 7 share the complete original prefix. Old bindings check its exact size.
 const ox_api legacy_api = [] {

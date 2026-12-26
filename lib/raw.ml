@@ -462,6 +462,20 @@ let slice operand (starts @ local) (limits @ local) (strides @ local) =
      : op value)]
 ;;
 
+let dynamic_update_slice operand update (starts @ local) =
+  [%c.alloc
+    ({|
+    require_abi7();
+    mlsize_t count = Wosize_val(%{starts:op iarray local_value});
+    if (count > OX_MAX_RANK) caml_invalid_argument("Openxla: too many slice starts");
+    void *indices[OX_MAX_RANK];
+    for (mlsize_t i = 0; i < count; ++i) indices[i] = OP(Field(%{starts}, i));
+    RETURN_OP(dynamic_update_slice, OP(%{operand:op value}), OP(%{update:op value}),
+              indices, (int)count);
+  |}
+     : op value)]
+;;
+
 let gather operand axis indices =
   [%c.alloc
     ({|

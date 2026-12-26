@@ -278,6 +278,11 @@ module Op : sig
       stride (default one). *)
   val slice : ?strides:int array -> t -> starts:int array -> limits:int array -> t
 
+  (** Return the operand with a rectangular region replaced by [update]. Both have the
+      same rank and element type. [starts] contains one scalar per dimension, all of the
+      same signed integer type. XLA clamps each start so the entire update fits. *)
+  val dynamic_update_slice : t -> update:t -> starts:t iarray @ local -> t
+
   (** Gather slices in the order given by an [S32] or [S64] vector. Its length replaces
       the selected dimension. Negative axes count from the end. XLA clamps out-of-range
       indices to the nearest valid index. Selecting from an empty axis requires an empty

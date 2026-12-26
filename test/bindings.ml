@@ -550,6 +550,7 @@ let () =
       ; ("structured control flow", fun () -> Control_flow.run client)
       ; ( "slicing, concatenation, index selection and addition"
         , fun () -> Indexing.run client )
+      ; ("dynamic slice updates", fun () -> Indexing.dynamic_update client)
       ; ("reductions and stable softmax", fun () -> Reductions.run client)
       ; ("immutable metadata and borrowed arguments", fun () -> Metadata.run client)
       ; ("buffer scopes, retain and release", fun () -> Ownership.run client)

@@ -51,6 +51,7 @@ val binary : int -> op -> op -> op
 val unary : int -> op -> op
 val select : op -> op -> op -> op
 val slice : op -> int iarray @ local -> int iarray @ local -> int iarray @ local -> op
+val dynamic_update_slice : op -> op -> op iarray @ local -> op
 val gather : op -> int -> op -> op
 val index_add : op -> int -> op -> op -> op
 val concatenate : op iarray @ local -> int -> op
