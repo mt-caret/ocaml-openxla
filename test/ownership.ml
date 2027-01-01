@@ -130,8 +130,50 @@ let mapped e (input @ local) =
   check_released () [@nontail]
 ;;
 
+let reserved client e =
+  let reserve () : Buffer.upload @ unique =
+    Buffer.reserve_upload client (Shape.create_iarray F32 [: 3 :])
+  in
+  Buffer.cancel_upload (reserve ());
+  let pending = reserve () in
+  let source = host () in
+  let independent = Buffer.of_bigarray client source in
+  let run = Executable.run_donating_async e [ Donate independent ] in
+  Stdlib.Gc.compact ();
+  let input = Buffer.upload pending source in
+  Genarray.fill source 0.;
+  let finish (outputs @ unique) =
+    match outputs with
+    | [ first; second ] ->
+      Buffer.with_release first check;
+      Buffer.with_release second Buffer.await_ready
+    | _ -> failwith "Expected two outputs"
+  in
+  finish run;
+  finish (Executable.run_donating e [ Donate input ]);
+  let words = 1 lsl 19 in
+  let bits = Array1.init int16_unsigned c_layout words (fun i -> i land 0xffff) in
+  let shape = Shape.create_iarray BF16 [: words :] in
+  let pending = Buffer.reserve_upload client shape in
+  (* Some batches are cancelled explicitly, others are abandoned. None can block a later
+     upload, even if its destination was allocated first. *)
+  for _ = 1 to 8 do
+    let _unused = Buffer.reserve_upload client shape in
+    Buffer.cancel_upload (Buffer.reserve_upload client shape)
+  done;
+  Stdlib.Gc.compact ();
+  let buffer = Buffer.upload_bf16_bits pending (genarray_of_array1 bits) in
+  Array1.fill bits 0;
+  Buffer.with_release buffer (fun b ->
+    let actual = Buffer.to_bf16_bits b |> array1_of_genarray in
+    for i = 0 to words - 1 do
+      if actual.{i} <> i land 0xffff then failwith "Source changed after upload"
+    done)
+;;
+
 let run client =
   let e = program client 3 in
+  reserved client e;
   let b = Buffer.of_bigarray client (host ()) in
   let retained = Buffer.retain (borrow_ b) in
   assert (Buffer.reference_count (borrow_ b) = 2);

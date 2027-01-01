@@ -325,3 +325,28 @@ Error: The value Op.shape is nonportable
          because it is used inside the function at file "ownership.mlt", line 3, characters 4-35
          which is expected to be portable.
 |}]
+
+let consume_upload client shape source =
+  let pending = Buffer.reserve_upload client shape in
+  Buffer.release (Buffer.upload pending source)
+[%%expect {| |}]
+
+let reuse_upload client shape source =
+  let pending = Buffer.reserve_upload client shape in
+  Buffer.release (Buffer.upload pending source);
+  Buffer.release (Buffer.upload pending source)
+[%%expect {|
+Line _, characters _-_:
+Error: This value is used here, but it has already been used as unique at:
+Line _, characters _-_:
+|}]
+
+let upload_after_cancel client shape source =
+  let pending = Buffer.reserve_upload client shape in
+  Buffer.cancel_upload pending;
+  Buffer.release (Buffer.upload pending source)
+[%%expect {|
+Line _, characters _-_:
+Error: This value is used here, but it has already been used as unique at:
+Line _, characters _-_:
+|}]

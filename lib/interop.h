@@ -167,6 +167,13 @@ static struct custom_operations buffer_memory_ops = {
   custom_compare_ext_default, custom_fixed_length_default
 };
 
+static value charge_memory(size_t bytes) {
+  CAMLparam0();
+  value memory = caml_alloc_custom_dep(&buffer_memory_ops, sizeof(size_t), bytes);
+  *(size_t *)Data_custom_val(memory) = bytes;
+  CAMLreturn(memory);
+}
+
 /* Raw.buffer is unboxed. The first field of Raw.buffer_handle is the slot. */
 static void *get_buffer(value buffer) {
   return get_handle(Field(buffer, 0), OX_BUFFER);

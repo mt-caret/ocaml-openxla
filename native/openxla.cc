@@ -51,6 +51,7 @@ struct ClientState {
   explicit ClientState(std::unique_ptr<xla::PjRtClient> c) : value(std::move(c)) {}
   std::unique_ptr<Distributed> distributed;
   std::unique_ptr<xla::PjRtClient> value;
+  bool supports_reserved_upload = true;
   std::mutex mutex;
   std::vector<xla::Future<>> pending;
 
@@ -158,6 +159,13 @@ struct BufferSlot {
   explicit BufferSlot(Buffer b) : buffer(std::move(b)) {}
   std::mutex mutex;
   Buffer buffer;
+};
+// While the manager owns the destination, no execution can acquire a handle
+// to it. Destroy the manager before releasing its client, including on cancel.
+struct Upload {
+  Client client;
+  xla::Shape shape;
+  std::unique_ptr<xla::PjRtClient::AsyncHostToDeviceTransferManager> manager;
 };
 struct Executable {
   Client client;
@@ -271,6 +279,7 @@ void Destroy(int kind, void* handle) {
     case OX_BUILDER: delete static_cast<BuilderRef*>(handle); break;
     case OX_OP: delete static_cast<Op*>(handle); break;
     case OX_COMPUTATION: delete static_cast<Computation*>(handle); break;
+    case OX_UPLOAD: delete static_cast<Upload*>(handle); break;
     case OX_BUFFER: delete static_cast<BufferSlot*>(handle); break;
     case OX_EXECUTABLE: delete static_cast<Executable*>(handle); break;
   }
@@ -366,6 +375,16 @@ absl::Status GpuClient(const char* plugin, const int64_t* devices, int count,
     }
   }
   auto state = std::make_shared<ClientState>(std::move(client));
+  TRY(cuda_api, pjrt::PjrtApi("cuda"));
+  // The C++ adapter calls optional C API extensions directly. Ordinary
+  // uploads are still available if the loaded plugin lacks reservations.
+  state->supports_reserved_upload =
+      cuda_api && cuda_api->struct_size >=
+          PJRT_STRUCT_SIZE(PJRT_Api, PJRT_AsyncHostToDeviceTransferManager_TransferLiteral) &&
+      cuda_api->PJRT_Client_CreateBuffersForAsyncHostToDevice &&
+      cuda_api->PJRT_AsyncHostToDeviceTransferManager_TransferLiteral &&
+      cuda_api->PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer &&
+      cuda_api->PJRT_AsyncHostToDeviceTransferManager_Destroy && cuda_api->PJRT_Event_OnReady;
   state->distributed = std::move(session);
   *out = new Client(std::move(state));
   return absl::OkStatus();
@@ -471,6 +490,56 @@ int BufferDonatedParameter(void* handle, int* parameter) {
     return absl::OkStatus();
   });
 }
+absl::StatusOr<xla::PjRtMemorySpace*> UploadMemory(const Client& client, int device) {
+  if (device < 0 || device >= client->value->addressable_device_count())
+    return Invalid("Local device index out of range");
+  return client->value->addressable_devices()[device]->default_memory_space();
+}
+int UploadReserve(void* client, int device, const ox_shape* s, void** out) {
+  return Guard([&]() -> absl::Status {
+    TRY(shape, Shape(*s));
+    const auto& c = *static_cast<Client*>(client);
+    TRY(submission, c->Begin());
+    if (!c->supports_reserved_upload)
+      return absl::UnimplementedError("The PJRT plugin does not support reserved uploads");
+    TRY(memory, UploadMemory(c, device));
+    TRY(manager, c->value->CreateBuffersForAsyncHostToDevice({&shape, 1}, memory));
+    *out = new Upload{c, std::move(shape), std::move(manager)};
+    return absl::OkStatus();
+  });
+}
+int UploadFill(void* reservation, const ox_shape* s, const void* data, size_t bytes,
+               void** out) {
+  return Guard([&]() -> absl::Status {
+    auto& upload = *static_cast<Upload*>(reservation);
+    TRY(submission, upload.client->Begin());
+    if (!upload.manager) return Invalid("Upload reservation already consumed");
+    TRY(shape, Shape(*s));
+    if (shape.element_type() != upload.shape.element_type() ||
+        shape.dimensions() != upload.shape.dimensions() ||
+        bytes != static_cast<size_t>(xla::ShapeUtil::ByteSizeOf(shape)))
+      return Invalid("Source shape or kind does not match the reserved upload");
+    if (bytes && !data) return Invalid("Missing upload storage");
+    char empty;
+    xla::BorrowingLiteral host(bytes ? static_cast<const char*>(data) : &empty, shape);
+    xla::LiteralSlice slice(host);
+    // Keep the host literal and the caller's root live throughout the
+    // transfer. The source callback only relinquishes the source. Check
+    // the buffer separately for asynchronous errors before publishing it.
+    // Destroy the manager before the literal even if submission fails.
+    auto manager = std::move(upload.manager);
+    auto [finished, consumed] = xla::MakePromise();
+    CHECK_STATUS(manager->TransferLiteralToBuffer(
+        0, slice, [finished = std::move(finished)]() mutable { finished.Set(); }));
+    // The source callback precedes the buffer definition. Waiting for the
+    // definition inside that callback would deadlock.
+    CHECK_STATUS(consumed.Await());
+    auto buffer = manager->RetrieveBuffer(0);
+    CHECK_STATUS(buffer->GetReadyFuture().Await());
+    *out = new BufferSlot(Buffer(new Storage(upload.client, std::move(buffer))));
+    return absl::OkStatus();
+  });
+}
 int BufferCreate(void* client, int device, const ox_shape* s, const void* data,
                  size_t bytes, void** out) {
   return Guard([&]() -> absl::Status {
@@ -479,9 +548,7 @@ int BufferCreate(void* client, int device, const ox_shape* s, const void* data,
       return Invalid("Host data size does not match its shape");
     const auto& c = *static_cast<Client*>(client);
     TRY(submission, c->Begin());
-    if (device < 0 || device >= c->value->addressable_device_count())
-      return Invalid("Local device index out of range");
-    TRY(memory, c->value->addressable_devices()[device]->default_memory_space());
+    TRY(memory, UploadMemory(c, device));
     TRY(buffer, c->value->BufferFromHostBuffer(data, shape.element_type(), shape.dimensions(),
         std::nullopt, xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
         nullptr, memory, nullptr));
@@ -1618,7 +1685,8 @@ int Execute(void* executable, const ox_argument* arguments, int replicas,
 const ox_api api = {
     sizeof(ox_api), Error, Destroy, ClientCreate, GpuCreate, ClientShutdown, ClientInfo,
     ClientCudaCapability, ClientDeviceCount, ClientProcessIndex,
-    ClientBytesInUse, BufferCreate, BufferRetain, BufferRelease, BufferReferenceCount,
+    ClientBytesInUse, UploadReserve, UploadFill,
+    BufferCreate, BufferRetain, BufferRelease, BufferReferenceCount,
     BufferDonatedParameter, BufferDevice, BufferShape, BufferAwaitReady, BufferCopy, BuilderCreate,
     Parameter, Constant, Binary, Dot, Unary, OptimizationBarrierMany, Select, Slice,
     ReplicaId, AllGather, ReduceScatterSum, CollectivePermute, Iota, Argsort, Gather,

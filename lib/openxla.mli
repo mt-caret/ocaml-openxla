@@ -188,6 +188,34 @@ end
 module Buffer : sig @@ portable
   type t : value mod contended portable
 
+  (** A one-shot reservation for an upload whose shape is known before its data. Reserve
+      before dispatching independent work to give PJRT the opportunity to overlap the
+      later transfer with that work. Overlap depends on the backend. This may increase
+      peak device memory. *)
+  type upload : value mod contended portable
+
+  (** Reserve on the local device, default 0. This requires the PJRT asynchronous host
+      transfer extension. The destination cannot be used until filled. *)
+  val reserve_upload : ?device:int -> Client.t -> Shape.t -> upload @ unique
+
+  (** Discard an unused reservation immediately. A dropped reservation retains its client
+      and destination until the GC reclaims it. *)
+  val cancel_upload : upload @ local unique -> unit
+
+  (** Fill the reservation with a matching array. This consumes the reservation even on
+      failure. Wait for transfer completion before returning, so the caller can
+      immediately reuse the source. Avoid mutating it or its aliases during the call. *)
+  val upload
+    :  upload @ local unique
+    -> ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t @ local
+    -> t @ unique
+
+  (** As [upload], using unsigned 16-bit storage for a BF16 reservation. *)
+  val upload_bf16_bits
+    :  upload @ local unique
+    -> (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t @ local
+    -> t @ unique
+
   (** Copy host data to local device [device] (default 0). The host array can be mutated
       after this call returns. *)
   val of_bigarray

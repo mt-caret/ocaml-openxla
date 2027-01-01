@@ -302,6 +302,22 @@ end
 
 module Buffer = struct
   type t = Raw.buffer
+  type upload = { reservation : Raw.reservation @@ aliased } [@@unboxed]
+
+  let reserve_upload ?(device = 0) client shape : upload @ unique =
+    let dtype = Element_type.to_int (Shape.element_type shape) in
+    { reservation = Raw.reserve_upload client ~device ~dtype (Shape.dims_iarray shape) }
+  ;;
+
+  let cancel_upload (t @ local unique) = Raw.cancel_upload t.reservation
+
+  let upload (t @ local unique) (array @ local) : t @ unique =
+    { Raw.handle = Raw.fill_upload t.reservation array false }
+  ;;
+
+  let upload_bf16_bits (t @ local unique) (array @ local) : t @ unique =
+    { Raw.handle = Raw.fill_upload t.reservation array true }
+  ;;
 
   let of_bigarray ?(device = 0) client (array @ local) : t @ unique =
     { Raw.handle = Raw.buffer client ~device array false }

@@ -14,6 +14,13 @@ type distributed =
 
 type buffer_slot : value mod contended portable
 type buffer_memory : value non_float mod contended portable
+type upload_slot : value mod contended portable
+
+(* The same dependent-memory charge follows a successful upload into its result. *)
+type reservation =
+  { pending : upload_slot
+  ; charge : buffer_memory @@ global
+  }
 
 (* [read_arguments] reads the slot from the first field. A handle can relinquish its
    reference to the accounting block independently of the other owners. *)
@@ -205,12 +212,68 @@ let buffer_memory slot =
     ({|
     ox_shape shape;
     check(api->buffer_shape(get_handle(%{slot:buffer_slot value}, OX_BUFFER), &shape));
-    size_t bytes = shape_bytes(&shape);
-    value memory = caml_alloc_custom_dep(&buffer_memory_ops, sizeof(size_t), bytes);
-    *(size_t *)Data_custom_val(memory) = bytes;
-    CAMLreturn(memory);
+    CAMLreturn(charge_memory(shape_bytes(&shape)));
   |}
      : buffer_memory value)]
+;;
+
+let reserve_upload client ~device ~dtype (dims @ local) =
+  [%c.alloc
+    ({|
+    CAMLlocal3(slot, memory, result);
+    ox_shape shape = {.dtype = Int_val(%{dtype:int value})};
+    shape.rank = dimensions(%{dims:int iarray local_value}, shape.dims);
+    size_t bytes = shape_bytes(&shape);
+    intnat index = Long_val(%{device:int value});
+    if (index < 0 || index > INT_MAX) caml_invalid_argument("Openxla: invalid local device");
+    slot = allocate_handle(OX_UPLOAD, 0);
+    void *c = get_handle(%{client:client value}, OX_CLIENT);
+    struct handle *owner = Handle(slot);
+    BLOCKING_CALL(api->upload_reserve(c, (int)index, &shape, &owner->pointer));
+    memory = charge_memory(bytes);
+    result = caml_alloc_tuple(2);
+    Store_field(result, 0, slot);
+    Store_field(result, 1, memory);
+    CAMLreturn(result);
+  |}
+     : reservation value)]
+;;
+
+let close_upload (slot @ local) =
+  [%c.alloc
+    {|
+    struct handle *owner = Handle(%{slot:upload_slot local_value});
+    api->destroy(OX_UPLOAD, owner->pointer);
+    owner->pointer = NULL;
+  |}]
+;;
+
+let cancel_upload (t @ local) = close_upload t.pending
+
+let fill (slot @ local) (array @ local) bf16_bits =
+  [%c.alloc
+    ({|
+    CAMLlocal1(result);
+    ox_shape shape;
+    size_t bytes = input_shape(%{array:('a, 'b) host local_value}, %{bf16_bits:bool value}, &shape);
+    result = allocate_handle(OX_BUFFER, 0);
+    void *reservation = get_handle(%{slot:upload_slot local_value}, OX_UPLOAD);
+    void *data = Caml_ba_data_val(%{array});
+    struct handle *owner = Handle(result);
+    BLOCKING_CALL(api->upload_fill(reservation, &shape, data, bytes, &owner->pointer));
+    CAMLreturn(result);
+  |}
+     : buffer_slot value)]
+;;
+
+let fill_upload (t @ local) (array @ local) bf16_bits =
+  match fill t.pending array bf16_bits with
+  | slot ->
+    cancel_upload t;
+    { slot; memory = This t.charge }
+  | exception exn ->
+    cancel_upload t;
+    raise exn
 ;;
 
 let upload client ~device (array @ local) bf16_bits =

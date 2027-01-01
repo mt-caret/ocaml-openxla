@@ -5,9 +5,9 @@
 #include <stdint.h>
 
 /* Private, versioned C boundary. C++ objects never cross into OCaml. */
-#define OX_ABI_VERSION 25
+#define OX_ABI_VERSION 26
 #define OX_MAX_RANK 16
-enum ox_kind { OX_CLIENT, OX_BUILDER, OX_OP, OX_COMPUTATION, OX_BUFFER, OX_EXECUTABLE };
+enum ox_kind { OX_CLIENT, OX_BUILDER, OX_OP, OX_COMPUTATION, OX_BUFFER, OX_EXECUTABLE, OX_UPLOAD };
 enum ox_reduction {
   OX_REDUCE_SUM, OX_REDUCE_PROD, OX_REDUCE_MIN, OX_REDUCE_MAX,
   OX_REDUCE_ALL, OX_REDUCE_ANY, OX_REDUCE_MEAN
@@ -70,6 +70,9 @@ typedef struct {
   int (*client_device_count)(void *client, int local, int *out);
   int (*client_process_index)(void *client, int *out);
   int (*client_bytes_in_use)(void *client, int64_t *out);
+  int (*upload_reserve)(void *client, int device, const ox_shape *shape, void **out);
+  int (*upload_fill)(void *reservation, const ox_shape *shape, const void *data,
+                     size_t bytes, void **out);
   int (*buffer_create)(void *client, int device, const ox_shape *shape,
                        const void *data, size_t bytes, void **out);
   int (*buffer_retain)(void *buffer, void **out);

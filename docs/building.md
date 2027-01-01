@@ -283,6 +283,37 @@ pages in a pool, so process memory in `nvidia-smi` can stay high.
 `Buffer.reference_count` includes transient borrows and can change concurrently.
 Neither value should be used for synchronization or to infer exclusive ownership.
 
+## Reserving an upload
+
+When you know the shape of the next input, you can reserve its device
+storage before submitting independent work. PJRT may then transfer that
+input while the independent work is running. Each reservation targets a
+specific local device and holds a reference to its client.
+
+```ocaml
+let next_input client ~shape ~dispatch_and_prepare : Buffer.t @ unique =
+  let pending = Buffer.reserve_upload client shape in
+  match dispatch_and_prepare () with
+  | array -> Buffer.upload pending array
+  | exception exn ->
+    Buffer.cancel_upload pending;
+    raise exn
+;;
+```
+
+`Buffer.upload` consumes the reservation, including on a shape or type
+error. For raw BF16 bits use `Buffer.upload_bf16_bits`. Keep the source
+and all its aliases unchanged during the call. On success, the returned
+buffer is ready and you can immediately overwrite the source. You can
+also retain, release or donate the buffer as usual.
+
+Use `Buffer.cancel_upload` if a batch is skipped. Dropping an unused
+reservation leaves reclamation to the GC. Reserving early increases the
+time the allocation can be live and can raise peak memory. Overlap depends
+on the allocator, the order of other uploads and support for PJRT's
+asynchronous host transfer API. Use `Buffer.of_bigarray` for an ordinary
+upload without a reservation.
+
 ## Buffer donation
 
 When an update replaces a tensor, XLA can reuse the old device allocation.

@@ -14,6 +14,7 @@ type distributed =
   ; timeout_seconds : int
   }
 
+type reservation : value mod contended portable
 type buffer_handle : value mod contended portable
 type buffer = { handle : buffer_handle @@ aliased } [@@unboxed]
 
@@ -51,6 +52,16 @@ val device_count : client -> local_only:bool -> int
 val process_index : client -> int
 val element_type : ('a, 'b) Bigarray.kind -> int
 val bytes_in_use : client -> int64
+
+val reserve_upload
+  :  client
+  -> device:int
+  -> dtype:int
+  -> int iarray @ local
+  -> reservation
+
+val cancel_upload : reservation @ local -> unit
+val fill_upload : reservation @ local -> ('a, 'b) host @ local -> bool -> buffer_handle
 val buffer : client -> device:int -> ('a, 'b) host @ local -> bool -> buffer_handle
 val buffer_device : buffer @ local -> int
 val buffer_retain : buffer @ local -> buffer_handle
